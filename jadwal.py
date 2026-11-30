@@ -24,7 +24,6 @@ st.set_page_config(
 # --- KONFIGURASI KEAMANAN & VALIDASI ---
 MAX_PIN_ATTEMPTS = 3
 LOCKOUT_SECONDS = 60
-SESSION_TIMEOUT_SECONDS = 5 * 60  # 5 menit
 MAX_EXCEL_SIZE_MB = 10
 MAX_EXCEL_SIZE_BYTES = MAX_EXCEL_SIZE_MB * 1024 * 1024
 MAX_EXCEL_SHEETS = 15
@@ -67,14 +66,13 @@ st.markdown(
 )
 
 # ===========================================================================
-# BLOK PENGECEKAN PIN DENGAN BATASAN 3x PERCOBAAN & TIMEOUT 5 MENIT
+# BLOK PENGECEKAN PIN DENGAN BATASAN 3x PERCOBAAN
 # ===========================================================================
 for k_def, v_def in [
     ("pin_valid", False),
     ("login_at", 0.0),
     ("failed_pin_attempts", 0),
     ("pin_lock_until", 0.0),
-    ("session_expired_msg", ""),
     ("uploader_key", 0),
 ]:
   if k_def not in st.session_state:
@@ -88,32 +86,20 @@ def _clear_uploaded_data():
     del st.session_state["multiselect_nomor_pr"]
 
 
-def _logout_session(expired=False):
+def _logout_session():
   """Mengunci ulang sesi dan membersihkan data unggahan dari memori sesi."""
   _clear_uploaded_data()
   st.session_state.pin_valid = False
   st.session_state.login_at = 0.0
-  if expired:
-    st.session_state.session_expired_msg = (
-        "Sesi otomatis berakhir setelah 5 menit. Silakan masukkan PIN kembali."
-    )
 
 
 now_ts = time.time()
-
-if st.session_state.pin_valid and st.session_state.login_at > 0:
-  if (now_ts - st.session_state.login_at) >= SESSION_TIMEOUT_SECONDS:
-    _logout_session(expired=True)
-    st.rerun()
 
 if not st.session_state.pin_valid:
   _, col_mid, _ = st.columns([1, 1.3, 1])
   with col_mid:
     with st.container(border=True):
       st.subheader("🔒 Verifikasi Akses")
-
-      if st.session_state.session_expired_msg:
-        st.warning(st.session_state.session_expired_msg)
 
       if now_ts < st.session_state.pin_lock_until:
         sisa_detik = max(1, int(st.session_state.pin_lock_until - now_ts))
@@ -125,7 +111,7 @@ if not st.session_state.pin_valid:
 
       st.caption(
           f"Masukkan PIN untuk membuka aplikasi Tracking Jadwal PR "
-          f"(maksimal {MAX_PIN_ATTEMPTS}x percobaan • durasi sesi 5 menit)."
+          f"(maksimal {MAX_PIN_ATTEMPTS}x percobaan)."
       )
       input_pin = st.text_input(
           "PIN Akses", type="password", placeholder="Masukkan PIN..."
@@ -139,7 +125,6 @@ if not st.session_state.pin_valid:
           st.session_state.login_at = time.time()
           st.session_state.failed_pin_attempts = 0
           st.session_state.pin_lock_until = 0.0
-          st.session_state.session_expired_msg = ""
           st.rerun()
         else:
           st.session_state.failed_pin_attempts += 1
@@ -1236,15 +1221,11 @@ def load_schedule_data(uploaded_file, ref_date_str: str):
 
 
 # ===========================================================================
-# SIDEBAR: SESI, UPLOAD & FILTER PR
+# SIDEBAR: UPLOAD & FILTER PR
 # ===========================================================================
 with st.sidebar:
   st.header("📂 Data Source")
   st.caption("Asset Management")
-  waktu_kadaluarsa = datetime.fromtimestamp(
-      st.session_state.login_at + SESSION_TIMEOUT_SECONDS, tz=TZ_WIB
-  ).strftime("%H:%M:%S WIB")
-  st.caption(f"⏱️ Sesi kadaluarsa pukul: **{waktu_kadaluarsa}**")
 
   uploaded_file = st.file_uploader(
       f"Upload File Excel - Jadwal (Maks. {MAX_EXCEL_SIZE_MB} MB)",
@@ -1258,7 +1239,7 @@ with st.sidebar:
 
   st.divider()
   if st.button("🚪 Kunci / Logout PIN", use_container_width=True):
-    _logout_session(expired=False)
+    _logout_session()
     st.rerun()
 
 if uploaded_file is not None:
@@ -1311,7 +1292,7 @@ if uploaded_file is not None:
       # TAB 1: MATA ANGGARAN
       # =======================================================================
       with tab_mata_anggaran:
-        st.title("Mata Anggaran")
+        st.markdown("### Mata Anggaran")
 
         if df_ma.empty or not fund_cols:
           st.info(
@@ -1405,7 +1386,7 @@ if uploaded_file is not None:
       # TAB 2: JADWAL AKTIVITAS (GANTT CHART & KARTU RINGKASAN)
       # =======================================================================
       with tab_aktivitas:
-        st.title("Gantt Chart Proses Pra Tender - Goods Receipt")
+        st.markdown("### Gantt Chart Proses Pra Tender - Goods Receipt")
         fig = px.timeline(
             df_filtered,
             x_start="Plan",
@@ -1800,7 +1781,7 @@ if uploaded_file is not None:
       # TAB 3: GRAFIK AKUMULASI PLAN VS REALISASI V_GOODS RECEIPT
       # =======================================================================
       with tab_gr_kurva:
-        st.title("Plan GR berdasarkan Nilai PR vs Realisasi Nilai PO")
+        st.markdown("### Plan GR berdasarkan Nilai PR vs Realisasi Nilai PO")
 
         def _extract_gr_df(df_src: pd.DataFrame) -> pd.DataFrame:
           df_out = (
@@ -2160,7 +2141,9 @@ if uploaded_file is not None:
       # TAB 4: ANALISA PROSES (MARKER MERAH & RATA-RATA DELAY PER TAHAPAN)
       # =======================================================================
       with tab_analisis:
-        st.title("Analisa Delay yang Ditunjukkan Marker Merah pada Gantt Chart")
+        st.markdown(
+            "### Analisa Delay yang Ditunjukkan Marker Merah pada Gantt Chart"
+        )
 
         df_markers_all = df_combined_view[
             df_combined_view["Status_Posisi_Bar"].isin(["hijau", "merah"])
@@ -2298,7 +2281,7 @@ if uploaded_file is not None:
       # TAB 5: TABEL PRIORITAS DAN JADWAL
       # =======================================================================
       with tab_tabel:
-        st.title("Tabel Prioritas Pengadaan Berdasarkan Nilai PR")
+        st.markdown("### Tabel Prioritas Pengadaan Berdasarkan Nilai PR")
         if not df_prio_tbl.empty:
           st.dataframe(
               df_prio_tbl,
@@ -2340,7 +2323,9 @@ if uploaded_file is not None:
       # TAB 6: RISK MATRIKS & REKOMENDASI KEPUTUSAN
       # =======================================================================
       with tab_risk_matriks:
-        st.title("Risk Matriks Eksposur Nilai PR & Rekomendasi Keputusan")
+        st.markdown(
+            "### Risk Matriks Eksposur Nilai PR & Rekomendasi Keputusan"
+        )
 
         if df_risk_matrix.empty:
           st.info("Data PR & Jadwal belum tersedia untuk menyusun Risk Matriks.")
