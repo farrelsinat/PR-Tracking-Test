@@ -164,6 +164,29 @@ def _logout_session():
   st.session_state.login_at = 0.0
   st.session_state.logged_dedup_keys = set()
 
+def _get_allowed_user_pins() -> dict[str, str]:
+  """Mengambil mapping {nama_ternormalisasi: pin} dari st.secrets['user_pins']."""
+  raw_map = st.secrets.get("user_pins", {})
+  allowed: dict[str, str] = {}
+  if isinstance(raw_map, dict):
+    for raw_user, raw_pin in raw_map.items():
+      norm_user = _normalize_username(str(raw_user))
+      pin_str = str(raw_pin) if raw_pin is not None else ""
+      if norm_user and pin_str:
+        allowed[norm_user] = pin_str
+  return allowed
+
+
+def _verify_user_pin(
+    username_bersih: str, input_pin: str, allowed_pins: dict[str, str]
+) -> bool:
+  """Memeriksa apakah username terdaftar dan PIN-nya cocok secara constant-time."""
+  if not input_pin or username_bersih not in allowed_pins:
+    return False
+  expected_pin = allowed_pins[username_bersih]
+  return hmac.compare_digest(
+      input_pin.encode("utf-8"), expected_pin.encode("utf-8")
+  )
 
 now_ts = time.time()
 
@@ -195,16 +218,19 @@ if not st.session_state.pin_valid:
       )
       if st.button("Masuk", type="primary", use_container_width=True):
         username_bersih = _normalize_username(input_username)
-        benar_pin = str(st.secrets.get("APP_PIN", ""))
+        allowed_pins = _get_allowed_user_pins()
 
         if not username_bersih or not RE_USERNAME_VALID.match(username_bersih):
           st.error(
               "Masukkan Nama yang valid (minimal 2 karakter; huruf, angka,"
               " spasi, titik, underscore, atau tanda hubung)."
           )
-        elif not benar_pin:
-          st.error("Konfigurasi PIN aplikasi belum diatur di server.")
-        elif input_pin and hmac.compare_digest(input_pin, benar_pin):
+        elif not allowed_pins:
+          st.error(
+              "Konfigurasi daftar user & PIN (`[user_pins]`) belum diatur di"
+              " server."
+          )
+        elif _verify_user_pin(username_bersih, input_pin, allowed_pins):
           st.session_state.pin_valid = True
           st.session_state.user_name = username_bersih
           st.session_state.login_at = time.time()
@@ -216,11 +242,16 @@ if not st.session_state.pin_valid:
               event="LOGIN_PIN",
               status="BERHASIL",
               username=username_bersih,
-              keterangan="Verifikasi username & PIN berhasil",
+              keterangan="Verifikasi user terdaftar & PIN berhasil",
           )
           st.rerun()
         else:
           st.session_state.failed_pin_attempts += 1
+          alasan_gagal = (
+              "Nama tidak terdaftar"
+              if username_bersih not in allowed_pins
+              else "PIN salah"
+          )
           if st.session_state.failed_pin_attempts >= MAX_PIN_ATTEMPTS:
             st.session_state.pin_lock_until = time.time() + LOCKOUT_SECONDS
             st.session_state.failed_pin_attempts = 0
@@ -229,8 +260,8 @@ if not st.session_state.pin_valid:
                 status="LOCKOUT",
                 username=username_bersih,
                 keterangan=(
-                    f"Gagal {MAX_PIN_ATTEMPTS}x berturut-turut, terkunci"
-                    f" {LOCKOUT_SECONDS} detik"
+                    f"{alasan_gagal} ({MAX_PIN_ATTEMPTS}x gagal berturut-turut,"
+                    f" terkunci {LOCKOUT_SECONDS} detik)"
                 ),
             )
             st.rerun()
@@ -243,11 +274,14 @@ if not st.session_state.pin_valid:
                 status="GAGAL",
                 username=username_bersih,
                 keterangan=(
-                    f"PIN salah (percobaan ke-{st.session_state.failed_pin_attempts})"
+                    f"{alasan_gagal} (percobaan"
+                    f" ke-{st.session_state.failed_pin_attempts})"
                 ),
             )
+            # Pesan error dibuat generik agar tidak membocorkan nama mana saja yang terdaftar
             st.error(
-                f"PIN salah. Sisa kesempatan percobaan: **{sisa_percobaan} kali**."
+                "Nama atau PIN tidak sesuai. Sisa kesempatan percobaan:"
+                f" **{sisa_percobaan} kali**."
             )
   st.stop()
 
