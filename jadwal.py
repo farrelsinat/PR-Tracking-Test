@@ -665,7 +665,7 @@ def _process_jadwal_sheet(
     sheet_name: str | None,
     pr_info_map: dict,
     sumber_label: str = "utama",
-    fallback_date: str = "2026-11-20",
+    fallback_date: str | None = None,
 ) -> pd.DataFrame:
   if sheet_name is None:
     return pd.DataFrame()
@@ -737,7 +737,9 @@ def _process_jadwal_sheet(
   df["Realisasi_Is_None"] = df["Realisasi_Input"].apply(_is_none_text)
   df["Realisasi_Tgl"] = _parse_tanggal_fleksibel(df["Realisasi_Input"])
 
-  default_ts = pd.to_datetime(fallback_date)
+  default_ts = pd.to_datetime(pd.to_datetime(fallback_date)
+      if fallback_date and str(fallback_date).strip()
+      else pd.Timestamp.now().normalize())
   processed_groups = []
 
   for pr_num, group in df.groupby("Nomor PR", sort=False):
