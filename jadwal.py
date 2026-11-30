@@ -1,27 +1,27 @@
 from datetime import datetime, timedelta, timezone
+import hmac
+import re
+import time
 from zoneinfo import ZoneInfo
+
+import numpy as np
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import streamlit as st
 
 try:
   TZ_WIB = ZoneInfo("Asia/Jakarta")
 except Exception:
   TZ_WIB = timezone(timedelta(hours=7))
 
-import hmac
-import html
-import re
-import time
-import pandas as pd
-import plotly.express as px
-import plotly.graph_objects as go
-import streamlit as st
-
 st.set_page_config(
-    page_title="Tracking Jadwal PR & Gantt Chart",
+    page_title="Tracking Jadwal PR & Asset Planning",
     page_icon="📋",
     layout="wide",
 )
 
-# --- KONFIGURASI KEAMANAN ---
+# --- KONFIGURASI KEAMANAN & VALIDASI ---
 MAX_PIN_ATTEMPTS = 3
 LOCKOUT_SECONDS = 60
 SESSION_TIMEOUT_SECONDS = 5 * 60  # 5 menit
@@ -30,7 +30,6 @@ MAX_EXCEL_SIZE_BYTES = MAX_EXCEL_SIZE_MB * 1024 * 1024
 MAX_EXCEL_SHEETS = 15
 MAX_EXCEL_ROWS = 10000
 
-# --- STYLING RINGAN UNTUK MEMPERCANTIK KOMPONEN BAWAAN STREAMLIT ---
 st.markdown(
     """
     <style>
@@ -45,22 +44,19 @@ st.markdown(
         padding: 0.65rem 0.75rem;
         box-shadow: 0 2px 6px rgba(15, 23, 42, 0.04);
       }
-      div[data-testid="stMetricLabel"] p {
-        font-size: 0.82rem !important;
-        white-space: normal !important;
-        overflow-wrap: break-word !important;
-        line-height: 1.2 !important;
-      }
-      div[data-testid="stMetricValue"] {
-        font-size: 1.15rem !important;
-        line-height: 1.25 !important;
-      }
-      div[data-testid="stMetricValue"] > div {
-        font-size: 1.15rem !important;
+      [data-testid="stMetricValue"] > div {
         white-space: normal !important;
         overflow: visible !important;
-        text-overflow: unset !important;
-        word-break: break-word !important;
+        text-overflow: clip !important;
+        font-size: clamp(1rem, 1.5vw, 1.35rem) !important;
+        line-height: 1.2 !important;
+      }
+      [data-testid="stMetricLabel"] > div,
+      div[data-testid="stMetricLabel"] p {
+        white-space: normal !important;
+        overflow: visible !important;
+        text-overflow: clip !important;
+        line-height: 1.2 !important;
       }
       div[data-testid="stMetricDelta"] {
         font-size: 0.78rem !important;
@@ -70,19 +66,19 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-# --- BLOK PENGECEKAN PIN DENGAN BATASAN 3x PERCOBAAN & TIMEOUT 5 MENIT ---
-if "pin_valid" not in st.session_state:
-  st.session_state.pin_valid = False
-if "login_at" not in st.session_state:
-  st.session_state.login_at = 0.0
-if "failed_pin_attempts" not in st.session_state:
-  st.session_state.failed_pin_attempts = 0
-if "pin_lock_until" not in st.session_state:
-  st.session_state.pin_lock_until = 0.0
-if "session_expired_msg" not in st.session_state:
-  st.session_state.session_expired_msg = ""
-if "uploader_key" not in st.session_state:
-  st.session_state.uploader_key = 0
+# ===========================================================================
+# BLOK PENGECEKAN PIN DENGAN BATASAN 3x PERCOBAAN & TIMEOUT 5 MENIT
+# ===========================================================================
+for k_def, v_def in [
+    ("pin_valid", False),
+    ("login_at", 0.0),
+    ("failed_pin_attempts", 0),
+    ("pin_lock_until", 0.0),
+    ("session_expired_msg", ""),
+    ("uploader_key", 0),
+]:
+  if k_def not in st.session_state:
+    st.session_state[k_def] = v_def
 
 
 def _clear_uploaded_data():
@@ -105,7 +101,6 @@ def _logout_session(expired=False):
 
 now_ts = time.time()
 
-# Cek apakah sesi aktif sudah melewati batas waktu 5 menit
 if st.session_state.pin_valid and st.session_state.login_at > 0:
   if (now_ts - st.session_state.login_at) >= SESSION_TIMEOUT_SECONDS:
     _logout_session(expired=True)
@@ -163,65 +158,269 @@ if not st.session_state.pin_valid:
 
 # --- HEADER UTAMA ---
 with st.container(border=True):
-  st.markdown("## 📋 Tracking Timeline Pengadaan Berdasarkan Nomor PR")
+  st.markdown("### INVESTASI NON BUSINESS DEVELOPMENT")
   st.caption(
-      "Gantt Chart Jadwal Proses Pengadaan (Plan & Realisasi) • Fungsi Asset Management"
+      "Tracking Timeline Pengadaan, Mata Anggaran & Risk Matriks • Asset Management"
   )
 
+# ===========================================================================
+# KONSTANTA REGEX & KAMUS REKOMENDASI BERBASIS 22 TAHAPAN, SINYAL & HISTORI
+# ===========================================================================
+RE_PRA_TENDER = r"pra\s*tender"
+RE_PENERBITAN_PO = r"t_penerbitan\s*po|penerbitan\s*po|no\s*po"
+RE_DELIVERY = r"u_delivery|u_delivered|21_delivered|delivery\s*time"
+RE_GOODS_RECEIPT = r"v_goods\s*receipt|goods\s*receipt"
+RE_FAC_CODE = r"^FAC\d+$"
 
-def _sanitize_text(val, max_len=250):
-  """Membersihkan teks dinamis dari Excel agar aman dari injeksi HTML/Markdown."""
+STAGE_ACTION_LEXICON: dict[str, str] = {
+    "a_pra tender (**)": (
+        "verifikasi kelengkapan PR, spesifikasi teknis, dan persetujuan awal"
+        " serta evaluasi opsi FAC bila paket belum siap"
+    ),
+    "b_revisi boq": (
+        "pembatasan ruang lingkup revisi BOQ agar tidak melebar dan tidak"
+        " memperpanjang jadwal ke Goods Receipt"
+    ),
+    "c_pembuatan doc tender & pengundangan": (
+        "finalisasi RKS, syarat teknis, dan pengumuman tender agar meminimalkan"
+        " klarifikasi berulang"
+    ),
+    "d_aanwijzing (pre-bid)": (
+        "pencatatan pertanyaan peserta dan penerbitan addendum resmi tepat"
+        " waktu"
+    ),
+    "e_pemasukan doc pengadaan": (
+        "pemantauan partisipasi penawar dan mitigasi dini risiko gagal kuorum"
+        " atau Re Tender"
+    ),
+    "f_pembukaan sampul i": (
+        "pelaksanaan pembukaan Sampul I dan pencatatan kelengkapan dokumen"
+        " administrasi serta teknis"
+    ),
+    "g_evaluasi dokumen administrasi & teknis": (
+        "percepatan evaluasi administrasi dan teknis bersama tim fungsi terkait"
+        " sejak awal"
+    ),
+    "h_klarifikasi teknis": (
+        "pengiriman pertanyaan klarifikasi teknis yang terukur dengan batas"
+        " waktu respons ketat"
+    ),
+    "i_evaluasi dokumen administrasi & teknis setelah klarifikasi teknis": (
+        "penetapan hasil evaluasi teknis pascaklarifikasi dan penilaian dini"
+        " potensi Re Tender atau FAC"
+    ),
+    "j_pengumuman lulus sampul i": (
+        "penerbitan pengumuman kelulusan Sampul I dan kejelasan jadwal"
+        " pembukaan penawaran harga"
+    ),
+    "k_oe": (
+        "validasi dan persetujuan Owner Estimate (OE) terkini sebelum"
+        " pembukaan penawaran komersial"
+    ),
+    "l_pembukaan penawaran komersial doc sampul ii": (
+        "pembukaan penawaran Sampul II dan pembandingan harga terhadap OE serta"
+        " alokasi Mata Anggaran"
+    ),
+    "m_evaluasi harga penawaran": (
+        "evaluasi kewajaran harga dan kelengkapan penawaran terhadap OE agar"
+        " negosiasi segera berjalan"
+    ),
+    "n_negosiasi harga penawaran 1 & 2": (
+        "percepatan negosiasi harga putaran 1 dan 2 dalam batas pagu dan target"
+        " waktu"
+    ),
+    "o_memo kaji ulang": (
+        "penyelesaian justifikasi dan kelengkapan dokumen Memo Kaji Ulang"
+        " dengan expediting harian"
+    ),
+    "p_kirim re oe*": (
+        "percepatan penyusunan dan persetujuan Revised OE (RE OE) bersama"
+        " fungsi terkait"
+    ),
+    "q_laporan hasil pengadaan": (
+        "finalisasi Laporan Hasil Pengadaan (LHP) lengkap dengan dasar"
+        " penetapan pemenang"
+    ),
+    "r_pengumuman pemenang": (
+        "penerbitan pengumuman pemenang tepat waktu dan pengawalan masa sanggah"
+    ),
+    "s_sppl": (
+        "penerbitan SPPL dan konfirmasi kesanggupan penyedia beserta"
+        " kelengkapan dokumen"
+    ),
+    "t_penerbitan po / no po": (
+        "pengawalan pembuatan dan persetujuan PO di sistem hingga nomor PO"
+        " terbit serta penguncian baseline delivery dan GR"
+    ),
+    "u_delivery time sesuai po": (
+        "expediting berkala ke vendor (manufaktur, inspeksi/FAT, pengiriman) dan"
+        " evaluasi mitigasi atau FAC bila melewati target"
+    ),
+    "v_goods receipt": (
+        "koordinasi kedatangan barang, pemeriksaan fisik/kualitas, dan"
+        " pencatatan Goods Receipt secara real-time"
+    ),
+}
+
+SIGNAL_LEXICON: dict[str, str] = {
+    "fac": "penyelarasan PR pengganti pada Jadwal Penyesuaian",
+    "hold": "penyelesaian status Hold dan kepastian kelanjutan paket",
+    "resend": "percepatan kelengkapan dan pengiriman ulang Memo DP3",
+    "re_tender": "mitigasi risiko pengulangan tender (Re Tender)",
+    "delay": "pemulihan keterlambatan jadwal",
+    "tight_gr": "pengamanan sisa waktu menuju target Goods Receipt",
+    "high_value": "pengawalan ketat paket strategis bernilai tinggi (> USD 1 juta)",
+}
+
+
+# ===========================================================================
+# FUNGSI HELPER, VALIDASI & PEMROSESAN DATA
+# ===========================================================================
+def _clean_text_str(val, max_len: int = 250) -> str:
+  """Membersihkan karakter kontrol/spasi berlebih tanpa melakukan HTML-escape ganda."""
   if pd.isna(val):
     return ""
-  text = str(val).replace("\n", " ").replace("\r", " ")
-  text = re.sub(r"[\x00-\x1f\x7f]", "", text).strip()
-  text = html.escape(text, quote=True)
-  if len(text) > max_len:
-    text = text[:max_len].rstrip() + "..."
-  return text
+  s = re.sub(r"[\x00-\x1f\x7f]", "", str(val))
+  s = " ".join(s.split()).strip()
+  if s.lower() in ("", "nan", "none", "nat", "-"):
+    return ""
+  if len(s) > max_len:
+    return s[:max_len].rstrip() + "..."
+  return s
 
 
-def _parse_tanggal_fleksibel(series):
-  """Parsing tanggal standar dari Excel maupun teks tanggal bahasa Inggris."""
-
-  def _norm_str(val):
-    if pd.isna(val):
-      return val
-    if isinstance(val, str):
-      s = val.strip()
-      return pd.NaT if (s == "" or s.lower() == "none") else s
-    return val
-
-  return pd.to_datetime(series.apply(_norm_str), errors="coerce")
+def _clean_text_series(series: pd.Series, max_len: int = 250) -> pd.Series:
+  s = (
+      series.fillna("")
+      .astype(str)
+      .str.replace(r"[\x00-\x1f\x7f]", "", regex=True)
+      .str.replace(r"\s+", " ", regex=True)
+      .str.strip()
+  )
+  s = s.where(~s.str.lower().isin(["", "nan", "none", "nat", "-"]), "")
+  return s.str.slice(0, max_len)
 
 
-def _format_bulan_tahun_en(period_obj):
-  """Mengubah pd.Period('M') menjadi format 'January 2026'."""
+def _match_stage_action(stage_desc: str) -> str:
+  clean_stage = _clean_text_str(stage_desc, max_len=180)
+  stage_key = clean_stage.lower()
+  if stage_key in STAGE_ACTION_LEXICON:
+    return STAGE_ACTION_LEXICON[stage_key]
+  for k, v in STAGE_ACTION_LEXICON.items():
+    if k in stage_key:
+      return v
+  return f"pengawalan penyelesaian tahap {clean_stage or 'proses berjalan'}"
+
+
+def compose_stage_recommendation(
+    stage_desc: str,
+    risk_score: int,
+    status_pr: str = "",
+    proses_tender: str = "",
+    sign_fac: str = "",
+    sumber_jadwal: str = "utama",
+    max_delay: float = 0.0,
+    sisa_hari: float = 999.0,
+    gr_done: bool = False,
+    missing_hist_stages: str = "",
+    impact_level: int = 1,
+) -> str:
+  clean_stage = _clean_text_str(stage_desc, max_len=180)
+  gaps_clean = _clean_text_str(missing_hist_stages, max_len=250)
+  stage_label = f"[{clean_stage}] " if clean_stage else ""
+
+  if gr_done and not gaps_clean:
+    return (
+        f"{stage_label}Prioritas rendah: proses pengadaan hingga Goods Receipt"
+        " telah terealisasi lengkap."
+    )
+
+  if gr_done and gaps_clean:
+    return (
+        f"{stage_label}Prioritas rendah (validasi data): terdapat"
+        " inkonsistensi pencatatan histori tanggal pada proses pengadaan"
+        f" dimana pada tahapan {gaps_clean} terdapat histori yang tidak"
+        " tercatat."
+    )
+
+  aksi_tahap = _match_stage_action(clean_stage)
+  st_low = (status_pr or "").lower()
+  pt_low = (proses_tender or "").lower()
+  sign_up = (sign_fac or "").strip().upper()
+  is_fac_origin = sign_up.startswith("FAC") and sumber_jadwal == "utama"
+
+  pemicu: list[str] = []
+  if gaps_clean:
+    pemicu.append(
+        "kroscek & lengkapi inkonsistensi histori tanggal pada tahapan"
+        f" {gaps_clean}"
+    )
+  if is_fac_origin:
+    pemicu.append(SIGNAL_LEXICON["fac"])
+  if "hold" in st_low:
+    pemicu.append(SIGNAL_LEXICON["hold"])
+  if "resend" in st_low:
+    pemicu.append(SIGNAL_LEXICON["resend"])
+  if "re tender" in pt_low or "re-tender" in pt_low:
+    pemicu.append(SIGNAL_LEXICON["re_tender"])
+  if pd.notna(max_delay) and float(max_delay) > 0:
+    pemicu.append(f"{SIGNAL_LEXICON['delay']} (+{int(max_delay)} hari)")
+  if pd.notna(sisa_hari) and float(sisa_hari) < 90:
+    pemicu.append(f"{SIGNAL_LEXICON['tight_gr']} (sisa {int(sisa_hari)} hari)")
+  if int(impact_level) == 5 and not pemicu:
+    pemicu.append(SIGNAL_LEXICON["high_value"])
+
+  pemicu_unik = list(dict.fromkeys(pemicu))
+  fokus_str = (
+      f" dengan fokus pada {', '.join(pemicu_unik)}" if pemicu_unik else ""
+  )
+
+  if int(risk_score) >= 15 or is_fac_origin:
+    prefix = f"{stage_label}Prioritas tinggi: lakukan"
+  elif int(risk_score) >= 8:
+    prefix = f"{stage_label}Prioritas sedang: tingkatkan"
+  else:
+    prefix = f"{stage_label}Prioritas rendah: lanjutkan"
+
+  return f"{prefix} {aksi_tahap}{fokus_str}."
+
+
+def _parse_tanggal_fleksibel(series: pd.Series) -> pd.Series:
+  s_clean = series.astype(str).str.strip()
+  mask_invalid = (
+      series.isna()
+      | s_clean.eq("")
+      | s_clean.str.lower().isin(["none", "nan", "nat"])
+  )
+  cleaned = series.where(~mask_invalid, other=np.nan)
+  return pd.to_datetime(cleaned, errors="coerce")
+
+
+def _format_bulan_tahun_en(period_obj) -> str:
   return period_obj.strftime("%B %Y") if pd.notna(period_obj) else ""
 
 
-def _clean_id_str(val):
-  """Mengubah angka/teks ID (Nomor PR / Nomor PO) menjadi string bersih tanpa '.0'."""
+def _clean_id_str(val) -> str:
   if pd.isna(val) or str(val).strip() == "":
     return ""
   num_val = pd.to_numeric(val, errors="coerce")
-  if pd.notna(num_val):
+  if pd.notna(num_val) and np.isfinite(num_val):
     return str(int(round(num_val)))
-  s = _sanitize_text(val, max_len=64)
+  s = _clean_text_str(val, max_len=64)
   return s[:-2] if s.endswith(".0") else s
 
 
-def _format_usd(val):
-  """Format nilai numerik ke format mata uang."""
+def _format_usd(val) -> str:
   num_val = pd.to_numeric(val, errors="coerce")
   return f"USD {num_val:,.2f}" if pd.notna(num_val) else ""
 
 
-def _is_none_text(val):
-  """Mendeteksi apakah nilai mentah pada kolom Realisasi berisi teks 'none'."""
-  if pd.isna(val):
-    return False
-  return str(val).strip().lower() in {"none", "nan", "nat"}
+def _is_none_text(val) -> bool:
+  return False if pd.isna(val) else str(val).strip().lower() == "none"
+
+
+def _is_fac_sign(sign_str: str) -> bool:
+  return str(sign_str).strip().upper().startswith("FAC")
 
 
 def _validate_excel_upload(uploaded_file):
@@ -239,76 +438,154 @@ def _validate_excel_upload(uploaded_file):
   if not file_name.endswith((".xlsx", ".xls")):
     raise ValueError("Format file tidak didukung. Gunakan file .xlsx atau .xls.")
 
-  # Cek magic bytes file Excel (.xlsx = ZIP PK\x03\x04, .xls = OLE2 \xD0\xCF\x11\xE0)
   uploaded_file.seek(0)
   header_bytes = uploaded_file.read(4)
   uploaded_file.seek(0)
   is_xlsx_sig = header_bytes == b"PK\x03\x04"
   is_xls_sig = header_bytes == b"\xd0\xcf\x11\xe0"
   if not (is_xlsx_sig or is_xls_sig):
-    raise ValueError(
-        "Isi file tidak valid sebagai dokumen Excel (.xlsx/.xls)."
-    )
+    raise ValueError("Isi file tidak valid sebagai dokumen Excel (.xlsx/.xls).")
 
 
-def load_schedule_data(uploaded_file):
-  _validate_excel_upload(uploaded_file)
-  uploaded_file.seek(0)
-  xls = pd.ExcelFile(uploaded_file)
+def _parse_pr_info_sheet(xls: pd.ExcelFile, sheet_name: str | None) -> dict:
+  pr_info_map = {}
+  if sheet_name is None:
+    return pr_info_map
 
-  if len(xls.sheet_names) > MAX_EXCEL_SHEETS:
-    raise ValueError(
-        f"Jumlah sheet ({len(xls.sheet_names)}) melebihi batas maksimal {MAX_EXCEL_SHEETS} sheet."
-    )
-
-  # 1. Baca sheet Jadwal dengan keep_default_na=False agar teks "None" tidak otomatis berubah jadi NaN
-  jadwal_sheet = next(
-      (s for s in xls.sheet_names if s.strip().lower() == "jadwal"),
-      xls.sheet_names[0],
+  df_pr = pd.read_excel(
+      xls,
+      sheet_name=sheet_name,
+      keep_default_na=False,
+      nrows=MAX_EXCEL_ROWS + 1,
   )
+  if len(df_pr) > MAX_EXCEL_ROWS:
+    raise ValueError(
+        f"Jumlah baris pada sheet '{sheet_name}' melebihi batas maksimal {MAX_EXCEL_ROWS:,}."
+    )
+
+  df_pr.columns = df_pr.columns.astype(str).str.strip()
+  if "Nomor PR" not in df_pr.columns:
+    return pr_info_map
+
+  col_map = {c.lower(): c for c in df_pr.columns}
+  header_col = col_map.get("header")
+  sign_col = col_map.get("sign")
+  status_col = col_map.get("status")
+  proses_col = col_map.get("proses tender")
+  buyer_col = col_map.get("buyer")
+  boq_col = col_map.get("status boq") or col_map.get("boq")
+  dp3_col = col_map.get("memo dp3")
+  plan_dt_col = col_map.get("plan dt")
+  hari_pr_col = col_map.get("hari")
+  ket_col = next((c for c in df_pr.columns if "keterangan" in c.lower()), None)
+
+  for _, r in df_pr.iterrows():
+    k = _clean_id_str(r.get("Nomor PR"))
+    if k:
+      n_pr = pd.to_numeric(r.get("Nilai PR"), errors="coerce")
+      n_po = pd.to_numeric(r.get("Nilai PO"), errors="coerce")
+      pr_info_map[k] = {
+          "sign": _clean_text_str(r.get(sign_col) if sign_col else "", 64),
+          "header": _clean_text_str(
+              r.get(header_col) if header_col else "", 200
+          ),
+          "status_pr": _clean_text_str(
+              r.get(status_col) if status_col else "", 100
+          ),
+          "proses_tender": _clean_text_str(
+              r.get(proses_col) if proses_col else "", 120
+          ),
+          "buyer": _clean_text_str(r.get(buyer_col) if buyer_col else "", 120),
+          "status_boq": _clean_text_str(
+              r.get(boq_col) if boq_col else "", 100
+          ),
+          "memo_dp3": _clean_text_str(r.get(dp3_col) if dp3_col else "", 120),
+          "plan_dt": _clean_text_str(
+              r.get(plan_dt_col) if plan_dt_col else "", 80
+          ),
+          "hari_pr": _clean_text_str(
+              r.get(hari_pr_col) if hari_pr_col else "", 40
+          ),
+          "keterangan_pr": _clean_text_str(
+              r.get(ket_col) if ket_col else "", 250
+          ),
+          "no_po": _clean_id_str(r.get("Nomor PO")),
+          "nilai_pr": _format_usd(n_pr),
+          "nilai_po": _format_usd(n_po),
+          "nilai_pr_num": float(n_pr) if pd.notna(n_pr) else 0.0,
+          "nilai_po_num": float(n_po) if pd.notna(n_po) else 0.0,
+      }
+  return pr_info_map
+
+
+def _parse_mata_anggaran_sheet(xls: pd.ExcelFile, sheet_name: str | None):
+  if sheet_name is None:
+    return pd.DataFrame(), [], "Sub Total PR"
+
+  df_ma = pd.read_excel(
+      xls,
+      sheet_name=sheet_name,
+      keep_default_na=False,
+      nrows=MAX_EXCEL_ROWS + 1,
+  )
+  if len(df_ma) > MAX_EXCEL_ROWS:
+    raise ValueError(
+        f"Jumlah baris pada sheet '{sheet_name}' melebihi batas maksimal {MAX_EXCEL_ROWS:,}."
+    )
+
+  df_ma.columns = df_ma.columns.astype(str).str.strip()
+  if df_ma.empty or "Nomor PR" not in df_ma.columns:
+    return pd.DataFrame(), [], "Sub Total PR"
+
+  df_ma["Nomor PR"] = df_ma["Nomor PR"].apply(_clean_id_str)
+  df_ma = df_ma[
+      (df_ma["Nomor PR"] != "")
+      & (~df_ma["Nomor PR"].str.lower().str.startswith("total"))
+  ].copy()
+  if df_ma.empty:
+    return pd.DataFrame(), [], "Sub Total PR"
+
+  total_col = next(
+      (
+          c
+          for c in df_ma.columns
+          if c.strip().lower() in ("sub total pr", "grand total")
+      ),
+      "Sub Total PR",
+  )
+  fund_cols = [c for c in df_ma.columns if c not in ("Nomor PR", total_col)]
+
+  for c in fund_cols:
+    df_ma[c] = pd.to_numeric(df_ma[c], errors="coerce").fillna(0.0)
+  df_ma[total_col] = (
+      pd.to_numeric(df_ma[total_col], errors="coerce").fillna(0.0)
+      if total_col in df_ma.columns
+      else df_ma[fund_cols].sum(axis=1)
+  )
+  return df_ma.reset_index(drop=True), fund_cols, total_col
+
+
+def _process_jadwal_sheet(
+    xls: pd.ExcelFile,
+    sheet_name: str | None,
+    pr_info_map: dict,
+    sumber_label: str = "utama",
+    fallback_date: str = "2026-11-20",
+) -> pd.DataFrame:
+  if sheet_name is None:
+    return pd.DataFrame()
+
   df = pd.read_excel(
       xls,
-      sheet_name=jadwal_sheet,
+      sheet_name=sheet_name,
       keep_default_na=False,
       nrows=MAX_EXCEL_ROWS + 1,
   )
   if len(df) > MAX_EXCEL_ROWS:
     raise ValueError(
-        f"Jumlah baris melebihi batas maksimal {MAX_EXCEL_ROWS:,} baris."
+        f"Jumlah baris pada sheet '{sheet_name}' melebihi batas maksimal {MAX_EXCEL_ROWS:,}."
     )
 
-  # 2. Baca mapping Nomor PR -> Header, Nomor PO, Nilai PR, Nilai PO dari sheet "Nomor PR"
-  pr_info_map = {}
-  pr_sheet = next(
-      (s for s in xls.sheet_names if s.strip().lower() == "nomor pr"), None
-  )
-  if pr_sheet is not None:
-    df_pr_sheet = pd.read_excel(
-        xls, sheet_name=pr_sheet, nrows=MAX_EXCEL_ROWS
-    )
-    df_pr_sheet.columns = df_pr_sheet.columns.astype(str).str.strip()
-    header_col = next(
-        (c for c in df_pr_sheet.columns if c.strip().lower() == "header"),
-        None,
-    )
-    if "Nomor PR" in df_pr_sheet.columns:
-      for _, r_pr in df_pr_sheet.dropna(subset=["Nomor PR"]).iterrows():
-        k = _clean_id_str(r_pr["Nomor PR"])
-        if k:
-          raw_header = r_pr.get(header_col) if header_col else ""
-          clean_header = _sanitize_text(raw_header, max_len=200)
-          n_pr_num = pd.to_numeric(r_pr.get("Nilai PR"), errors="coerce")
-          n_po_num = pd.to_numeric(r_pr.get("Nilai PO"), errors="coerce")
-          pr_info_map[k] = {
-              "header": clean_header,
-              "no_po": _clean_id_str(r_pr.get("Nomor PO")),
-              "nilai_pr": _format_usd(n_pr_num),
-              "nilai_po": _format_usd(n_po_num),
-              "nilai_pr_num": float(n_pr_num) if pd.notna(n_pr_num) else 0.0,
-              "nilai_po_num": float(n_po_num) if pd.notna(n_po_num) else 0.0,
-          }
-
-  # 3. Normalisasi nama & isi kolom (abaikan kolom catatan/Unnamed)
   df.columns = df.columns.astype(str).str.strip()
   valid_cols = [
       c
@@ -317,106 +594,115 @@ def load_schedule_data(uploaded_file):
       and "warna kuning" not in c.lower()
   ]
   df = df[valid_cols].copy()
+  if df.empty:
+    return pd.DataFrame()
 
   col_rules = [
+      (("sign",), "Sign_Input"),
       (("realisasi", "actual", "aktual"), "Realisasi_Input"),
       (("pr", "nomor"), "Nomor PR"),
       (("deskripsi", "tahapan"), "Deskripsi"),
       (("hari", "duration"), "Hari"),
       (("plan", "tanggal", "mulai"), "Plan_Input"),
+      (("keterangan",), "Keterangan_Jadwal"),
   ]
-  rename_map = {
-      col: target
-      for col in df.columns
-      for keys, target in col_rules
-      if any(k in col.lower() for k in keys)
-  }
-  df = df.rename(columns=rename_map)
-  if "Realisasi_Input" not in df.columns:
-    df["Realisasi_Input"] = ""
+  rename_map = {}
+  for col in df.columns:
+    col_low = col.lower()
+    for keys, target in col_rules:
+      if any(k in col_low for k in keys) and target not in rename_map.values():
+        rename_map[col] = target
+        break
 
+  df = df.rename(columns=rename_map)
   if "Nomor PR" not in df.columns or "Deskripsi" not in df.columns:
-    raise ValueError(
-        "Kolom wajib ('Nomor PR' atau 'Deskripsi') tidak ditemukan pada sheet Jadwal."
-    )
+    return pd.DataFrame()
+
+  for col_def, val_def in [
+      ("Realisasi_Input", ""),
+      ("Sign_Input", ""),
+      ("Keterangan_Jadwal", ""),
+      ("Hari", 1),
+      ("Plan_Input", pd.NaT),
+  ]:
+    if col_def not in df.columns:
+      df[col_def] = val_def
 
   df["Nomor PR"] = df["Nomor PR"].apply(_clean_id_str)
   df = df[df["Nomor PR"] != ""].copy()
-  df["Deskripsi"] = df["Deskripsi"].apply(
-      lambda v: _sanitize_text(v, max_len=180)
-  )
+  if df.empty:
+    return pd.DataFrame()
+
+  df["Sign_Input"] = _clean_text_series(df["Sign_Input"], 64)
+  df["Keterangan_Jadwal"] = _clean_text_series(df["Keterangan_Jadwal"], 250)
+  df["Deskripsi"] = _clean_text_series(df["Deskripsi"], 180)
+
   df["Hari"] = pd.to_numeric(df["Hari"], errors="coerce").fillna(1).astype(int)
   df["Plan_Input"] = _parse_tanggal_fleksibel(df["Plan_Input"])
-
-  # Tandai sel Realisasi yang secara eksplisit berisi teks "None" / "none"
   df["Realisasi_Is_None"] = df["Realisasi_Input"].apply(_is_none_text)
-  df["Realisasi_Input"] = _parse_tanggal_fleksibel(df["Realisasi_Input"])
+  df["Realisasi_Tgl"] = _parse_tanggal_fleksibel(df["Realisasi_Input"])
 
-  # 4. Hitung tanggal kumulatif Plan & evaluasi posisi realisasi per Nomor PR
-  processed_rows = []
+  default_ts = pd.to_datetime(fallback_date)
+  processed_groups = []
+
   for pr_num, group in df.groupby("Nomor PR", sort=False):
-    group = group.reset_index(drop=True)
-    pra_tender_mask = group["Deskripsi"].str.lower().str.contains("pra tender")
+    df_grp = group.reset_index(drop=True).copy()
+    desc_low = df_grp["Deskripsi"].str.lower()
+
+    pra_mask = desc_low.str.contains(RE_PRA_TENDER, regex=True, na=False)
+    pra_valid = df_grp.loc[pra_mask, "Plan_Input"].dropna()
     plan_a_pra_tender = (
-        group.loc[pra_tender_mask, "Plan_Input"].dropna().iloc[0]
-        if pra_tender_mask.any()
-        and not group.loc[pra_tender_mask, "Plan_Input"].dropna().empty
-        else group.loc[0, "Plan_Input"]
+        pra_valid.iloc[0] if not pra_valid.empty else df_grp.loc[0, "Plan_Input"]
     )
-    plan_start = (
-        plan_a_pra_tender
-        if pd.notna(plan_a_pra_tender)
-        else pd.to_datetime("2026-11-20")
+    anchor_start = (
+        plan_a_pra_tender if pd.notna(plan_a_pra_tender) else default_ts
     )
-    temp_rows = []
 
-    for idx, row in group.iterrows():
-      plan_end = plan_start + pd.Timedelta(days=int(row["Hari"]))
-      desc_lower = str(row["Deskripsi"]).lower()
-
-      if "u_delivery" in desc_lower or "delivery time" in desc_lower:
-        milestone_plan = "📦 Delivery Time PO"
-      elif "v_goods receipt" in desc_lower or "goods receipt" in desc_lower:
-        milestone_plan = "📥 Goods Receipt (GR)"
-      elif idx == 0:
-        milestone_plan = "🏁 Mulai (Pra Tender)"
-      else:
-        milestone_plan = "⏳ Berjalan"
-
-      real_tgl = row["Realisasi_Input"]
-      if pd.notna(real_tgl):
-        if real_tgl < plan_start:
-          posisi_real, status_bar = "Di Luar Bar (Lebih Awal / Kiri)", "hijau"
-        elif real_tgl > plan_end:
-          posisi_real, status_bar = "Di Luar Bar (Lewat / Kanan)", "merah"
-        else:
-          posisi_real, status_bar = "Di Dalam Bar Plan", "hijau"
-      else:
-        posisi_real, status_bar = "-", None
-
-      new_row = row.copy()
-      new_row["Plan_A_Pra_Tender"] = plan_a_pra_tender
-      new_row["Plan"] = plan_start
-      new_row["Selesai"] = plan_end
-      new_row["Realisasi_Tgl"] = real_tgl
-      new_row["Posisi_Realisasi"] = posisi_real
-      new_row["Status_Posisi_Bar"] = status_bar
-      new_row["Milestone"] = milestone_plan
-      temp_rows.append(new_row)
-      plan_start = plan_end
-
-    df_group_calc = pd.DataFrame(temp_rows)
-
-    # Acuan khusus baris T_Penerbitan PO / No PO
-    po_mask = (
-        df_group_calc["Deskripsi"]
-        .str.lower()
-        .str.contains(
-            r"t_penerbitan\s*po|penerbitan\s*po|no\s*po", regex=True
-        )
+    cum_days = df_grp["Hari"].cumsum()
+    df_grp["Plan_A_Pra_Tender"] = plan_a_pra_tender
+    df_grp["Selesai"] = anchor_start + pd.to_timedelta(cum_days, unit="D")
+    df_grp["Plan"] = df_grp["Selesai"] - pd.to_timedelta(
+        df_grp["Hari"], unit="D"
     )
+
+    cond_milestone = [
+        desc_low.str.contains(RE_DELIVERY, regex=True, na=False),
+        desc_low.str.contains(RE_GOODS_RECEIPT, regex=True, na=False),
+        df_grp.index == 0,
+    ]
+    choice_milestone = [
+        "📦 Delivery Time PO",
+        "📥 Goods Receipt (GR)",
+        "🏁 Mulai (Pra Tender)",
+    ]
+    df_grp["Milestone"] = np.select(
+        cond_milestone, choice_milestone, default="⏳ Berjalan"
+    )
+
+    real_tgl = df_grp["Realisasi_Tgl"]
+    has_real = real_tgl.notna()
+    df_grp["Posisi_Realisasi"] = np.select(
+        [
+            has_real & (real_tgl < df_grp["Plan"]),
+            has_real & (real_tgl > df_grp["Selesai"]),
+            has_real,
+        ],
+        [
+            "Di Luar Bar (Lebih Awal / Kiri)",
+            "Di Luar Bar (Lewat / Kanan)",
+            "Di Dalam Bar Plan",
+        ],
+        default="-",
+    )
+    df_grp["Status_Posisi_Bar"] = np.select(
+        [has_real & (real_tgl > df_grp["Selesai"]), has_real],
+        ["merah", "hijau"],
+        default=None,
+    )
+
+    po_mask = desc_low.str.contains(RE_PENERBITAN_PO, regex=True, na=False)
     if po_mask.any():
-      po_row = df_group_calc.loc[po_mask].iloc[-1]
+      po_row = df_grp.loc[po_mask].iloc[-1]
       tgl_plan_po = (
           po_row["Plan_Input"]
           if pd.notna(po_row["Plan_Input"])
@@ -428,62 +714,533 @@ def load_schedule_data(uploaded_file):
     else:
       tgl_plan_po = tgl_akhir_po = tgl_real_po = tgl_target_po = pd.NaT
 
-    durasi_texts = []
-    for _, r_m in df_group_calc.iterrows():
-      r_tgl = r_m["Realisasi_Tgl"]
-      if pd.isna(r_tgl) or pd.isna(tgl_plan_po):
-        durasi_texts.append("-")
-      elif r_tgl <= tgl_plan_po:
-        sisa_hr = int((tgl_plan_po - r_tgl).days)
-        durasi_texts.append(
-            f"Durasi ke Rencana Penerbitan PO adalah {sisa_hr} hari."
-        )
-      else:
-        lewat_hr = int((r_tgl - tgl_plan_po).days)
-        durasi_texts.append(
-            f"Durasi dari Penerbitan PO sudah lewat {lewat_hr} hari."
-        )
+    if pd.notna(tgl_plan_po):
+      diff_po = (tgl_plan_po - real_tgl).dt.days
+      df_grp["Durasi_Hover_Text"] = np.where(
+          real_tgl.isna(),
+          "-",
+          np.where(
+              diff_po >= 0,
+              "Durasi ke Rencana Penerbitan PO adalah "
+              + diff_po.fillna(0).astype(int).astype(str)
+              + " hari.",
+              "Durasi dari Penerbitan PO sudah lewat "
+              + (-diff_po.fillna(0)).astype(int).astype(str)
+              + " hari.",
+          ),
+      )
+    else:
+      df_grp["Durasi_Hover_Text"] = "-"
 
     info_pr = pr_info_map.get(str(pr_num).strip(), {})
-    df_group_calc["Header_PR"] = info_pr.get("header", "")
-    df_group_calc["Tgl_Plan_PO"] = tgl_plan_po
-    df_group_calc["Tgl_Akhir_PO"] = tgl_akhir_po
-    df_group_calc["Tgl_Real_PO"] = tgl_real_po
-    df_group_calc["Tgl_Target_PO"] = tgl_target_po
-    df_group_calc["Durasi_Hover_Text"] = durasi_texts
-    df_group_calc["Nomor_PO_Terbit"] = info_pr.get("no_po", "")
-    df_group_calc["Nilai_PR_USD"] = info_pr.get("nilai_pr", "")
-    df_group_calc["Nilai_PO_USD"] = info_pr.get("nilai_po", "")
-    df_group_calc["Nilai_PR_Num"] = info_pr.get("nilai_pr_num", 0.0)
-    df_group_calc["Nilai_PO_Num"] = info_pr.get("nilai_po_num", 0.0)
-    processed_rows.append(df_group_calc)
+    jadwal_signs = df_grp.loc[df_grp["Sign_Input"] != "", "Sign_Input"]
+    effective_sign = (
+        jadwal_signs.iloc[0] if not jadwal_signs.empty else info_pr.get("sign", "")
+    )
+
+    df_grp["Sign_FAC"] = effective_sign
+    df_grp["Is_FAC"] = _is_fac_sign(effective_sign)
+    df_grp["Sumber_Jadwal"] = sumber_label
+    df_grp["Header_PR"] = info_pr.get("header", "")
+    df_grp["Status_PR"] = info_pr.get("status_pr", "")
+    df_grp["Proses_Tender"] = info_pr.get("proses_tender", "")
+    df_grp["Buyer"] = info_pr.get("buyer", "")
+    df_grp["Status_BOQ"] = info_pr.get("status_boq", "")
+    df_grp["Memo_DP3"] = info_pr.get("memo_dp3", "")
+    df_grp["Plan_DT"] = info_pr.get("plan_dt", "")
+    df_grp["Hari_PR"] = info_pr.get("hari_pr", "")
+    df_grp["Keterangan_PR"] = info_pr.get("keterangan_pr", "")
+    df_grp["Tgl_Plan_PO"] = tgl_plan_po
+    df_grp["Tgl_Akhir_PO"] = tgl_akhir_po
+    df_grp["Tgl_Real_PO"] = tgl_real_po
+    df_grp["Tgl_Target_PO"] = tgl_target_po
+    df_grp["Nomor_PO_Terbit"] = info_pr.get("no_po", "")
+    df_grp["Nilai_PR_USD"] = info_pr.get("nilai_pr", "")
+    df_grp["Nilai_PO_USD"] = info_pr.get("nilai_po", "")
+    df_grp["Nilai_PR_Num"] = info_pr.get("nilai_pr_num", 0.0)
+    df_grp["Nilai_PO_Num"] = info_pr.get("nilai_po_num", 0.0)
+    processed_groups.append(df_grp)
 
   return (
-      pd.concat(processed_rows, ignore_index=True)
-      if processed_rows
+      pd.concat(processed_groups, ignore_index=True)
+      if processed_groups
       else pd.DataFrame()
   )
 
 
-def hitung_progres_pr(df_pr_single):
-  """Menghitung tahapan tercapai & persentase progres satu PR secara konsisten."""
+def hitung_progres_pr(df_pr_single: pd.DataFrame):
   grp_reset = df_pr_single.reset_index(drop=True)
   total_tahapan = len(grp_reset)
   if total_tahapan == 0:
     return 0, 0, 0.0
-
   last_valid_idx = grp_reset["Realisasi_Tgl"].last_valid_index()
   if last_valid_idx is None:
     return 0, total_tahapan, 0.0
-
   tahapan_tercapai = int(last_valid_idx) + 1
-  persen_progres = (tahapan_tercapai / total_tahapan) * 100.0
-  return tahapan_tercapai, total_tahapan, persen_progres
+  return (
+      tahapan_tercapai,
+      total_tahapan,
+      (tahapan_tercapai / total_tahapan) * 100.0,
+  )
 
 
-# --- SIDEBAR: UPLOAD & FILTER PR ---
+def _summarize_pr_schedule_metrics(grp_all: pd.DataFrame) -> dict:
+  grp = grp_all.reset_index(drop=True)
+  last_valid_idx = grp["Realisasi_Tgl"].last_valid_index()
+  n_realized = int(grp["Realisasi_Tgl"].notna().sum())
+  delays = (grp["Realisasi_Tgl"] - grp["Selesai"]).dt.days
+  max_delay = float(delays.max()) if delays.notna().any() else 0.0
+  has_sign_jd = bool(
+      grp["Sign_FAC"].fillna("").astype(str).str.strip().ne("").any()
+  )
+
+  gr_mask = (
+      grp["Deskripsi"]
+      .str.lower()
+      .str.contains(RE_GOODS_RECEIPT, regex=True, na=False)
+  )
+  gr_rows = grp[gr_mask]
+  gr_done = bool(not gr_rows.empty and gr_rows["Realisasi_Tgl"].notna().any())
+  tgl_gr = gr_rows["Selesai"].fillna(gr_rows["Plan"]).dropna()
+  plan_gr_dt = tgl_gr.iloc[-1] if not tgl_gr.empty else pd.NaT
+
+  start_after = int(last_valid_idx) + 1 if last_valid_idx is not None else 0
+  after_rows = grp.iloc[start_after:]
+  is_none_after = after_rows.get(
+      "Realisasi_Is_None", pd.Series(False, index=after_rows.index)
+  )
+  pending_after = after_rows[
+      after_rows["Realisasi_Tgl"].isna() & (~is_none_after)
+  ]
+
+  if not pending_after.empty:
+    tahap_aktif = str(pending_after.iloc[0]["Deskripsi"]).strip()
+  else:
+    tahap_aktif = str(grp.iloc[-1]["Deskripsi"]).strip()
+
+  missing_gaps = []
+  if last_valid_idx is not None:
+    prior_rows = grp.iloc[: int(last_valid_idx)]
+    is_none_prior = prior_rows.get(
+        "Realisasi_Is_None", pd.Series(False, index=prior_rows.index)
+    )
+    missing_gaps = [
+        str(d).strip()
+        for d, r_dt, is_none in zip(
+            prior_rows["Deskripsi"], prior_rows["Realisasi_Tgl"], is_none_prior
+        )
+        if pd.isna(r_dt) and (not bool(is_none)) and str(d).strip()
+    ]
+
+  return {
+      "n_realized": n_realized,
+      "max_delay": max_delay,
+      "has_sign_jd": has_sign_jd,
+      "gr_done": gr_done,
+      "plan_gr_dt": plan_gr_dt,
+      "tahap_aktif": tahap_aktif,
+      "missing_hist_stages": ", ".join(dict.fromkeys(missing_gaps)),
+  }
+
+
+def _evaluasi_10_aturan_pr(
+    df_rm: pd.DataFrame, pr_progres_map: dict
+) -> pd.DataFrame:
+  """Pembobotan aktivitas mitigasi untuk prosentase kesiapan proses."""
+  rows = []
+  for _, r in df_rm.iterrows():
+    pr_str = _clean_id_str(r.get("Nomor PR", ""))
+
+    s1 = 1.0 if (pr_str != "" and re.fullmatch(r"\d+", pr_str)) else 0.0
+    boq_low = _clean_text_str(r.get("Status_BOQ", "")).lower()
+    s2 = 1.0 if boq_low == "done" else 0.0
+
+    plan_dt_ok = _clean_text_str(r.get("Plan_DT", "")) != ""
+    hari_pr_ok = _clean_text_str(r.get("Hari_PR", "")) != ""
+    s3 = 1.0 if (plan_dt_ok and hari_pr_ok) else 0.0
+
+    s4 = 1.0 if _clean_text_str(r.get("Memo_DP3", "")) != "" else 0.0
+    s5 = 1.0 if _clean_text_str(r.get("Header_PR", "")) != "" else 0.0
+
+    st_low = _clean_text_str(r.get("Status_PR", "")).lower()
+    if "proses" in st_low:
+      s6 = 1.0
+    elif "hold" in st_low:
+      s6 = 0.5
+    elif "resend" in st_low:
+      s6 = 0.25
+    else:
+      s6 = 0.0
+
+    _, _, pct_tab2 = pr_progres_map.get(pr_str, (0, 0, 0.0))
+    s7 = round(min(max(float(pct_tab2) / 100.0, 0.0), 1.0), 2)
+
+    s8 = 1.0 if _clean_text_str(r.get("Buyer", "")) != "" else 0.0
+
+    sign_up = _clean_text_str(r.get("Sign_Clean", "")).upper()
+    s9 = 0.5 if "FAC" in sign_up else 1.0
+
+    s10 = 1.0 if _clean_text_str(r.get("Nomor_PO_Terbit", "")) != "" else 0.0
+
+    skor_total = s1 + s2 + s3 + s4 + s5 + s6 + s7 + s8 + s9 + s10
+    pct_kesiapan = round((skor_total / 10.0) * 100.0, 1)
+
+    rows.append({
+        "R1_NoPR": s1,
+        "R2_BOQ": s2,
+        "R3_PlanDT_Hari": s3,
+        "R4_MemoDP3": s4,
+        "R5_Header": s5,
+        "R6_Status": s6,
+        "R7_Progres_Gantt": round(s7, 2),
+        "R8_Buyer": s8,
+        "R9_Sign": s9,
+        "R10_NoPO": s10,
+        "Skor_10_Aturan": round(skor_total, 2),
+        "Pct_Kesiapan_Proses": pct_kesiapan,
+    })
+
+  return pd.DataFrame(rows, index=df_rm.index)
+
+
+def _build_risk_matrix_df(
+    df_source: pd.DataFrame,
+    df_ma: pd.DataFrame,
+    fund_cols: list[str],
+    ref_ts: pd.Timestamp,
+    pr_progres_map: dict,
+) -> pd.DataFrame:
+  if df_source is None or df_source.empty:
+    return pd.DataFrame()
+
+  pr_base = df_source.drop_duplicates(subset=["Nomor PR"], keep="first").copy()
+  metrics_rows = [
+      {"Nomor PR": pr_key, **_summarize_pr_schedule_metrics(grp_all)}
+      for pr_key, grp_all in df_source.groupby("Nomor PR", sort=False)
+  ]
+  jadwal_grp = pd.DataFrame(metrics_rows)
+
+  if df_ma is not None and not df_ma.empty and fund_cols:
+    ma_melt = df_ma.melt(
+        id_vars=["Nomor PR"],
+        value_vars=fund_cols,
+        var_name="MA",
+        value_name="Val",
+    )
+    ma_melt = ma_melt[
+        pd.to_numeric(ma_melt["Val"], errors="coerce").fillna(0.0) > 0
+    ]
+    ma_map = (
+        ma_melt.groupby("Nomor PR")["MA"]
+        .agg(lambda s: ", ".join(dict.fromkeys(s)))
+        .to_dict()
+    )
+  else:
+    ma_map = {}
+
+  df_rm = pr_base.merge(jadwal_grp, on="Nomor PR", how="left")
+  df_rm["Nilai_PR_Num"] = pd.to_numeric(
+      df_rm["Nilai_PR_Num"], errors="coerce"
+  ).fillna(0.0)
+  df_rm["Nilai_PO_Num"] = pd.to_numeric(
+      df_rm["Nilai_PO_Num"], errors="coerce"
+  ).fillna(0.0)
+  df_rm["max_delay"] = pd.to_numeric(
+      df_rm["max_delay"], errors="coerce"
+  ).fillna(0.0)
+  df_rm["n_realized"] = df_rm["n_realized"].fillna(0).astype(int)
+  df_rm["gr_done"] = df_rm["gr_done"].fillna(False).astype(bool)
+  df_rm["tahap_aktif"] = df_rm["tahap_aktif"].fillna("V_Goods Receipt")
+  df_rm["missing_hist_stages"] = df_rm["missing_hist_stages"].fillna("")
+  df_rm["Sign_Clean"] = (
+      df_rm["Sign_FAC"].fillna("").astype(str).str.strip().str.upper()
+  )
+  df_rm["Mata_Anggaran"] = df_rm["Nomor PR"].map(ma_map).fillna("-")
+
+  tgl_gr_ser = pd.to_datetime(df_rm["plan_gr_dt"], errors="coerce")
+  df_rm["Plan_GR_Tgl"] = tgl_gr_ser
+  sisa_hari = (tgl_gr_ser - ref_ts).dt.days.fillna(365)
+  df_rm["Sisa_Hari_GR"] = sisa_hari
+
+  impact_bins = [-np.inf, 200_000.0, 400_000.0, 800_000.0, 1_000_000.0, np.inf]
+  df_rm["Impact"] = pd.cut(
+      df_rm["Nilai_PR_Num"],
+      bins=impact_bins,
+      labels=[1, 2, 3, 4, 5],
+      right=True,
+      include_lowest=True,
+  ).astype(int)
+
+  st_low = df_rm["Status_PR"].fillna("").astype(str).str.strip().str.lower()
+  pt_low = df_rm["Proses_Tender"].fillna("").astype(str).str.strip().str.lower()
+  has_gaps = df_rm["missing_hist_stages"].str.strip().ne("")
+  gr_clean_done = df_rm["gr_done"] & (~has_gaps)
+  gr_with_gaps = df_rm["gr_done"] & has_gaps
+  has_po_issued = (
+      df_rm["Nomor_PO_Terbit"].fillna("").astype(str).str.strip().ne("")
+  ) | (df_rm["Nilai_PO_Num"] > 0)
+
+  is_fac_origin = (
+      df_rm["Sign_Clean"].str.startswith("FAC")
+      | df_rm["has_sign_jd"].fillna(False)
+  ) & (df_rm["Sumber_Jadwal"] == "utama")
+
+  is_level_5 = st_low.str.contains("hold") | is_fac_origin
+  is_level_4 = (
+      pt_low.str.contains("re tender")
+      | st_low.str.contains("resend")
+      | (df_rm["max_delay"] > 30)
+      | (sisa_hari < 90)
+  )
+
+  lh = np.select(
+      [
+          gr_clean_done,
+          gr_with_gaps,
+          is_level_5,
+          is_level_4,
+          has_po_issued,
+          (df_rm["max_delay"] > 0)
+          | pt_low.str.contains("evtek|re oe|negosiasi|pratender"),
+          (sisa_hari > 240) & (df_rm["max_delay"] <= 0),
+      ],
+      [1, 2, 5, 4, 2, 3, 1],
+      default=2,
+  )
+
+  mask_impact5_open = (df_rm["Impact"] == 5) & (~df_rm["gr_done"])
+  lh = np.where(mask_impact5_open, np.maximum(lh, 3), lh)
+
+  df_rm["Likelihood"] = lh.astype(int)
+  df_rm["Risk_Score"] = df_rm["Impact"] * df_rm["Likelihood"]
+
+  df_rules = _evaluasi_10_aturan_pr(df_rm, pr_progres_map)
+  df_rm = pd.concat([df_rm, df_rules], axis=1)
+
+  df_rm["Zona"] = np.where(
+      df_rm["Risk_Score"] >= 15,
+      "High (Merah)",
+      np.where(df_rm["Risk_Score"] >= 8, "Medium (Kuning)", "Low (Hijau)"),
+  )
+
+  df_rm["Rekomendasi"] = [
+      compose_stage_recommendation(
+          stage_desc=tahap,
+          risk_score=skor,
+          status_pr=st_val,
+          proses_tender=pt_val,
+          sign_fac=sign_val,
+          sumber_jadwal=sumber_val,
+          max_delay=delay_val,
+          sisa_hari=sisa_val,
+          gr_done=gr_flag,
+          missing_hist_stages=gaps_str,
+          impact_level=imp_val,
+      )
+      for tahap, skor, st_val, pt_val, sign_val, sumber_val, delay_val, sisa_val, gr_flag, gaps_str, imp_val in zip(
+          df_rm["tahap_aktif"],
+          df_rm["Risk_Score"],
+          df_rm["Status_PR"],
+          df_rm["Proses_Tender"],
+          df_rm["Sign_Clean"],
+          df_rm["Sumber_Jadwal"],
+          df_rm["max_delay"],
+          df_rm["Sisa_Hari_GR"],
+          df_rm["gr_done"],
+          df_rm["missing_hist_stages"],
+          df_rm["Impact"],
+      )
+  ]
+  return df_rm
+
+
+@st.cache_data(show_spinner=False)
+def _load_schedule_from_bytes(file_bytes: bytes, ref_date_str: str):
+  import io
+
+  bio = io.BytesIO(file_bytes)
+  xls = pd.ExcelFile(bio)
+  if len(xls.sheet_names) > MAX_EXCEL_SHEETS:
+    raise ValueError(
+        f"Jumlah sheet ({len(xls.sheet_names)}) melebihi batas maksimal {MAX_EXCEL_SHEETS} sheet."
+    )
+
+  sheet_lookup = {s.strip().lower(): s for s in xls.sheet_names}
+  jadwal_sheet = sheet_lookup.get("jadwal", xls.sheet_names[0])
+  pr_sheet = sheet_lookup.get("nomor pr")
+  jadwal_adj_sheet = sheet_lookup.get("jadwal penyesuaian")
+  pr_adj_sheet = sheet_lookup.get("nomor pr penyesuaian")
+  ma_sheet = next(
+      (s for s in xls.sheet_names if "anggaran" in s.strip().lower()), None
+  )
+
+  pr_info_utama = _parse_pr_info_sheet(xls, pr_sheet)
+  pr_info_adj = _parse_pr_info_sheet(xls, pr_adj_sheet)
+
+  df_utama = _process_jadwal_sheet(xls, jadwal_sheet, pr_info_utama, "utama")
+  df_adj = _process_jadwal_sheet(
+      xls, jadwal_adj_sheet, pr_info_adj, "penyesuaian"
+  )
+  df_ma, fund_cols, ma_total_col = _parse_mata_anggaran_sheet(xls, ma_sheet)
+
+  if not df_utama.empty and not df_adj.empty:
+    fac_rows = df_utama[df_utama["Is_FAC"]].drop_duplicates(
+        subset=["Nomor PR"]
+    )
+    fac_header_map = {
+        str(r["Sign_FAC"]).strip().upper(): str(r["Header_PR"]).strip()
+        for _, r in fac_rows.iterrows()
+        if str(r["Sign_FAC"]).strip() and str(r["Header_PR"]).strip()
+    }
+    if fac_header_map:
+      empty_hdr = df_adj["Header_PR"].str.strip() == ""
+      mapped_hdr = (
+          df_adj["Sign_FAC"].str.strip().str.upper().map(fac_header_map)
+      )
+      df_adj.loc[empty_hdr & mapped_hdr.notna(), "Header_PR"] = mapped_hdr[
+          empty_hdr & mapped_hdr.notna()
+      ]
+
+  df_combined = (
+      pd.concat([df_utama, df_adj], ignore_index=True)
+      if not df_adj.empty
+      else df_utama.copy()
+  )
+
+  df_utama_sign_clean = (
+      df_utama["Sign_FAC"].fillna("").astype(str).str.strip().str.upper()
+  )
+  fac_code_set = set(
+      df_utama_sign_clean[df_utama_sign_clean.str.match(RE_FAC_CODE)]
+  )
+  fac_pr_set = set(
+      df_utama.loc[df_utama_sign_clean.isin(fac_code_set), "Nomor PR"]
+  )
+  has_fac = bool(fac_code_set) and bool(fac_pr_set)
+
+  if has_fac and not df_adj.empty:
+    df_utama_non_fac = df_utama[~df_utama["Nomor PR"].isin(fac_pr_set)]
+    df_adj_sign_clean = (
+        df_adj["Sign_FAC"].fillna("").astype(str).str.strip().str.upper()
+    )
+    df_adj_matched = df_adj[df_adj_sign_clean.isin(fac_code_set)].copy()
+    df_active_merged = pd.concat(
+        [df_utama_non_fac, df_adj_matched], ignore_index=True
+    )
+  else:
+    df_adj_matched = pd.DataFrame(columns=df_utama.columns)
+    df_active_merged = df_utama.copy()
+
+  pr_progres_map = {}
+  created_pr_count = pr_terbit_po_count = drafted_pr_count = 0
+  created_progres_sum = total_pr_created = total_po_created = (
+      total_pr_drafted
+  ) = 0.0
+
+  for pr_key, grp_all in df_utama.groupby("Nomor PR", sort=False):
+    grp_reset = grp_all.reset_index(drop=True)
+    t_capai, t_total, pct_single = hitung_progres_pr(grp_reset)
+    pr_progres_map[pr_key] = (t_capai, t_total, pct_single)
+
+    first_row = grp_reset.iloc[0]
+    n_pr = float(first_row.get("Nilai_PR_Num", 0.0) or 0.0)
+    n_po = float(first_row.get("Nilai_PO_Num", 0.0) or 0.0)
+    has_po = bool(str(first_row.get("Nomor_PO_Terbit", "")).strip())
+
+    if str(pr_key).strip().isdigit():
+      created_pr_count += 1
+      created_progres_sum += pct_single
+      total_pr_created += n_pr
+      if has_po:
+        pr_terbit_po_count += 1
+        total_po_created += n_po
+    else:
+      drafted_pr_count += 1
+      total_pr_drafted += n_pr
+
+  if not df_adj.empty:
+    for pr_key_adj, grp_adj in df_adj.groupby("Nomor PR", sort=False):
+      pr_progres_map[pr_key_adj] = hitung_progres_pr(
+          grp_adj.reset_index(drop=True)
+      )
+
+  resume_stats = {
+      "created_pr_count": created_pr_count,
+      "overall_progres_created_pct": (
+          created_progres_sum / created_pr_count
+          if created_pr_count > 0
+          else 0.0
+      ),
+      "pr_terbit_po_count": pr_terbit_po_count,
+      "total_pr_created": total_pr_created,
+      "total_po_created": total_po_created,
+      "drafted_pr_count": drafted_pr_count,
+      "total_pr_drafted": total_pr_drafted,
+  }
+
+  df_prio = (
+      df_combined.drop_duplicates(subset=["Nomor PR"], keep="first")
+      .sort_values("Nilai_PR_Num", ascending=False)
+      .reset_index(drop=True)
+  )
+  total_prio = float(df_prio["Nilai_PR_Num"].sum())
+  if total_prio > 0 and not df_prio.empty:
+    df_prio["Peringkat"] = range(1, len(df_prio) + 1)
+    kontribusi = (df_prio["Nilai_PR_Num"] / total_prio) * 100.0
+    kumulatif = kontribusi.cumsum()
+    df_prio_tbl = pd.DataFrame({
+        "Peringkat": df_prio["Peringkat"],
+        "Nomor PR": df_prio["Nomor PR"],
+        "Header": df_prio["Header_PR"],
+        "Nilai PR (USD)": df_prio["Nilai_PR_Num"].apply(_format_usd),
+        "Kontribusi (%)": kontribusi.map(lambda x: f"{x:.2f}%"),
+        "Kumulatif (%)": kumulatif.map(lambda x: f"{x:.2f}%"),
+    })
+  else:
+    df_prio_tbl = pd.DataFrame()
+
+  ref_ts = pd.to_datetime(ref_date_str)
+  df_risk_matrix = _build_risk_matrix_df(
+      df_active_merged, df_ma, fund_cols, ref_ts, pr_progres_map
+  )
+
+  fac_bundle = {
+      "has_fac": has_fac,
+      "fac_code_set": fac_code_set,
+      "fac_pr_set": fac_pr_set,
+      "df_adj_matched": df_adj_matched,
+      "df_active_merged": df_active_merged,
+  }
+
+  return (
+      df_utama,
+      df_adj,
+      df_combined,
+      df_ma,
+      fund_cols,
+      ma_total_col,
+      pr_progres_map,
+      resume_stats,
+      df_prio_tbl,
+      df_risk_matrix,
+      fac_bundle,
+  )
+
+
+def load_schedule_data(uploaded_file, ref_date_str: str):
+  _validate_excel_upload(uploaded_file)
+  uploaded_file.seek(0)
+  file_bytes = uploaded_file.read()
+  uploaded_file.seek(0)
+  return _load_schedule_from_bytes(file_bytes, ref_date_str)
+
+
+# ===========================================================================
+# SIDEBAR: SESI, UPLOAD & FILTER PR
+# ===========================================================================
 with st.sidebar:
   st.header("📂 Data Source")
+  st.caption("Asset Management")
   waktu_kadaluarsa = datetime.fromtimestamp(
       st.session_state.login_at + SESSION_TIMEOUT_SECONDS, tz=TZ_WIB
   ).strftime("%H:%M:%S WIB")
@@ -506,8 +1263,22 @@ with st.sidebar:
 
 if uploaded_file is not None:
   try:
-    df_all = load_schedule_data(uploaded_file)
-    daftar_pr = sorted(df_all["Nomor PR"].unique())
+    hari_ini = pd.Timestamp.now(tz=TZ_WIB).tz_localize(None).normalize()
+    (
+        df_all,
+        df_adj_all,
+        df_combined_view,
+        df_ma,
+        fund_cols,
+        ma_total_col,
+        pr_progres_map,
+        resume_stats,
+        df_prio_tbl,
+        df_risk_matrix,
+        fac_bundle,
+    ) = load_schedule_data(uploaded_file, hari_ini.strftime("%Y-%m-%d"))
+
+    daftar_pr = sorted(df_combined_view["Nomor PR"].unique())
     selected_pr = st.sidebar.multiselect(
         "Pilih Nomor PR:",
         options=daftar_pr,
@@ -516,187 +1287,277 @@ if uploaded_file is not None:
     )
 
     if selected_pr:
-      df_filtered = df_all[df_all["Nomor PR"].isin(selected_pr)].copy()
+      df_filtered = df_combined_view[
+          df_combined_view["Nomor PR"].isin(selected_pr)
+      ].copy()
 
-      tab_aktivitas, tab_tabel, tab_gr_kurva = st.tabs([
-          "📈 Jadwal Aktivitas",
-          "📄 Resume Tabel Jadwal",
-          "📊 Plan vs Realisasi Goods Receipt",
+      (
+          tab_mata_anggaran,
+          tab_aktivitas,
+          tab_gr_kurva,
+          tab_analisis,
+          tab_tabel,
+          tab_risk_matriks,
+      ) = st.tabs([
+          "Mata Anggaran",
+          "Jadwal Aktivitas",
+          "Plan vs Realisasi Goods Receipt",
+          "Analisa Proses",
+          "Tabel Prioritas dan Jadwal",
+          "Risk Matriks",
       ])
 
-      # --- TAB 1: JADWAL AKTIVITAS (GANTT CHART & KARTU RINGKASAN) ---
+      # =======================================================================
+      # TAB 1: MATA ANGGARAN
+      # =======================================================================
+      with tab_mata_anggaran:
+        st.title("Mata Anggaran")
+
+        if df_ma.empty or not fund_cols:
+          st.info(
+              "Data sheet 'Mata Anggaran' tidak ditemukan atau belum terisi."
+          )
+        else:
+          filter_ma_sidebar = st.checkbox(
+              "Filter sesuai Nomor PR yang dipilih di sidebar",
+              value=False,
+              key="cb_filter_ma_sidebar",
+          )
+          df_ma_view = (
+              df_ma[df_ma["Nomor PR"].isin(selected_pr)].copy()
+              if filter_ma_sidebar
+              else df_ma.copy()
+          )
+
+          if df_ma_view.empty:
+            st.warning(
+                "Nomor PR yang dipilih di sidebar tidak ditemukan pada sheet"
+                " Mata Anggaran."
+            )
+          else:
+            total_ma_usd = float(df_ma_view[ma_total_col].sum())
+            col_sums = df_ma_view[fund_cols].sum().sort_values(ascending=False)
+
+            m1, m2, _ = st.columns(3, border=True)
+            m1.metric(
+                f"Total Anggaran dari {ma_total_col}",
+                f"USD {total_ma_usd:,.2f}",
+            )
+            m2.metric("Jumlah Nomor PR Tercatat", f"{len(df_ma_view)} PR")
+
+            df_ma_bar = (
+                col_sums[col_sums > 0]
+                .reset_index()
+                .rename(columns={"index": "Mata Anggaran", 0: "Total (USD)"})
+            )
+            if not df_ma_bar.empty:
+              fig_ma = px.bar(
+                  df_ma_bar,
+                  x="Mata Anggaran",
+                  y="Total (USD)",
+                  text=df_ma_bar["Total (USD)"].map(lambda v: f"{v:,.0f}"),
+                  title="Total Nilai per Mata Anggaran",
+              )
+              max_ma_val = max(float(df_ma_bar["Total (USD)"].max()), 1.0)
+              fig_ma.update_traces(
+                  marker_color="#2563eb", textposition="outside"
+              )
+              fig_ma.update_layout(
+                  plot_bgcolor="white",
+                  yaxis=dict(
+                      tickprefix="USD ",
+                      tickformat=",.0f",
+                      showgrid=True,
+                      gridcolor="#e2e8f0",
+                      range=[0, max_ma_val * 1.15],
+                  ),
+                  xaxis=dict(showgrid=False),
+                  margin=dict(t=50, b=50),
+              )
+              st.plotly_chart(
+                  fig_ma, use_container_width=True, key="chart_mata_anggaran"
+              )
+
+            display_ma_cols = ["Nomor PR"] + fund_cols + [ma_total_col]
+            df_ma_tbl = df_ma_view[display_ma_cols].copy()
+
+            total_row_dict = {"Nomor PR": "Total Mata Anggaran"}
+            for c in fund_cols + [ma_total_col]:
+              val_sum = float(df_ma_tbl[c].sum())
+              total_row_dict[c] = _format_usd(val_sum) if val_sum > 0 else "-"
+              df_ma_tbl[c] = df_ma_tbl[c].apply(
+                  lambda v: _format_usd(v) if v > 0 else "-"
+              )
+
+            df_ma_tbl = df_ma_tbl.reset_index(drop=True)
+            df_ma_tbl.index = range(1, len(df_ma_tbl) + 1)
+            df_ma_tbl_final = pd.concat(
+                [df_ma_tbl, pd.DataFrame([total_row_dict], index=["Total"])]
+            )
+
+            st.dataframe(
+                df_ma_tbl_final,
+                use_container_width=True,
+                key="tabel_mata_anggaran",
+            )
+
+      # =======================================================================
+      # TAB 2: JADWAL AKTIVITAS (GANTT CHART & KARTU RINGKASAN)
+      # =======================================================================
       with tab_aktivitas:
-        with st.container(border=True):
-          fig = px.timeline(
-              df_filtered,
-              x_start="Plan",
-              x_end="Selesai",
-              y="Deskripsi",
-              color="Milestone",
-              color_discrete_map={
-                  "🏁 Mulai (Pra Tender)": "#059669",
-                  "⏳ Berjalan": "#d97706",
-                  "📦 Delivery Time PO": "#e11d48",
-                  "📥 Goods Receipt (GR)": "#2563eb",
-              },
-              hover_data={
-                  "Nomor PR": True,
-                  "Hari": True,
-                  "Plan": "|%d %b %Y",
-                  "Selesai": "|%d %b %Y",
-                  "Milestone": False,
-              },
-              labels={
-                  "Deskripsi": "Tahapan Pekerjaan",
-                  "Plan": "Tanggal Mulai",
-                  "Selesai": "Tanggal Selesai",
-              },
+        st.title("Gantt Chart Proses Pra Tender - Goods Receipt")
+        fig = px.timeline(
+            df_filtered,
+            x_start="Plan",
+            x_end="Selesai",
+            y="Deskripsi",
+            color="Milestone",
+            color_discrete_map={
+                "🏁 Mulai (Pra Tender)": "#01831d",
+                "⏳ Berjalan": "#afb41f",
+                "📦 Delivery Time PO": "#dc2626",
+                "📥 Goods Receipt (GR)": "#2563eb",
+            },
+            hover_data={
+                "Nomor PR": True,
+                "Hari": True,
+                "Plan": "|%d %b %Y",
+                "Selesai": "|%d %b %Y",
+                "Milestone": False,
+            },
+            labels={
+                "Deskripsi": "Tahapan Pekerjaan",
+                "Plan": "Tanggal Mulai",
+                "Selesai": "Tanggal Selesai",
+            },
+        )
+
+        df_markers = df_filtered.dropna(subset=["Realisasi_Tgl"]).copy()
+        if not df_markers.empty:
+          df_markers["Tgl_Str"] = df_markers["Realisasi_Tgl"].dt.strftime(
+              "%d %b %Y"
+          )
+          df_markers["PO_Str"] = df_markers["Tgl_Plan_PO"].apply(
+              lambda d: (
+                  d.strftime("%d %b %Y") if pd.notna(d) else "Belum ada Plan PO"
+              )
           )
 
-          df_markers = df_filtered.dropna(subset=["Realisasi_Tgl"]).copy()
-          if not df_markers.empty:
-            df_markers["Tgl_Str"] = df_markers["Realisasi_Tgl"].dt.strftime(
-                "%d %b %Y"
-            )
-            df_markers["PO_Str"] = df_markers["Tgl_Plan_PO"].apply(
-                lambda d: (
-                    d.strftime("%d %b %Y")
-                    if pd.notna(d)
-                    else "Belum ada Plan PO"
-                )
-            )
+          jml_hijau = int((df_markers["Status_Posisi_Bar"] == "hijau").sum())
+          jml_merah = int((df_markers["Status_Posisi_Bar"] == "merah").sum())
+          total_hm = jml_hijau + jml_merah
+          pct_hijau = (jml_hijau / total_hm * 100.0) if total_hm > 0 else 0.0
+          pct_merah = (jml_merah / total_hm * 100.0) if total_hm > 0 else 0.0
 
-            jml_hijau = int((df_markers["Status_Posisi_Bar"] == "hijau").sum())
-            jml_merah = int((df_markers["Status_Posisi_Bar"] == "merah").sum())
-            total_hm = jml_hijau + jml_merah
-
-            pct_hijau = (jml_hijau / total_hm * 100.0) if total_hm > 0 else 0.0
-            pct_merah = (jml_merah / total_hm * 100.0) if total_hm > 0 else 0.0
-
-            marker_configs = [
-                (
-                    df_markers[df_markers["Status_Posisi_Bar"] == "hijau"],
-                    f"Realisasi (Lebih Awal atau Tepat) — {pct_hijau:.2f}%",
-                    "#16a34a",
-                    "Titik Realisasi (On Track / Lebih Awal)",
-                ),
-                (
-                    df_markers[df_markers["Status_Posisi_Bar"] == "merah"],
-                    f"Realisasi (Lebih Lambat) — {pct_merah:.2f}%",
-                    "#dc2626",
-                    "Titik Realisasi (Lewat Bar Plan)",
-                ),
-            ]
-            for df_sub, name_lbl, clr, hover_title in marker_configs:
-              if not df_sub.empty:
-                fig.add_trace(
-                    go.Scatter(
-                        x=df_sub["Realisasi_Tgl"],
-                        y=df_sub["Deskripsi"],
-                        mode="markers",
-                        name=name_lbl,
-                        marker=dict(
-                            color=clr,
-                            size=7,
-                            line=dict(color="#0f172a", width=0.5),
-                        ),
-                        customdata=list(
-                            zip(
-                                df_sub["Nomor PR"],
-                                df_sub["Tgl_Str"],
-                                df_sub["Durasi_Hover_Text"],
-                                df_sub["PO_Str"],
-                            )
-                        ),
-                        hovertemplate=(
-                            f"<b>{hover_title}</b><br>"
-                            "Nomor PR: %{customdata[0]}<br>"
-                            "Tahapan: %{y}<br>"
-                            "Tanggal: <b>%{customdata[1]}</b><br>"
-                            "<b>%{customdata[2]}</b> (Plan PO:"
-                            " %{customdata[3]})<extra></extra>"
-                        ),
-                    )
-                )
-
-          urutan_deskripsi = (
-              df_filtered[df_filtered["Nomor PR"] == selected_pr[0]][
-                  "Deskripsi"
-              ]
-              .drop_duplicates()
-              .tolist()
-          )
-          fig.update_yaxes(
-              categoryorder="array",
-              categoryarray=urutan_deskripsi,
-              autorange="reversed",
-          )
-          fig.update_layout(
-              paper_bgcolor="#ffffff",
-              plot_bgcolor="#f8fafc",
-              font=dict(size=11, color="#0f172a"),
-              margin=dict(t=1, b=1),
-              xaxis=dict(
-                  showgrid=True, gridcolor="#e2e8f0", tickformat="%d %b %Y"
+          for status_key, name_lbl, clr, hover_title in [
+              (
+                  "hijau",
+                  f"Realisasi (Lebih Awal atau Tepat) — {pct_hijau:.2f}%",
+                  "#16a34a",
+                  "Titik Realisasi (On Track / Lebih Awal)",
               ),
-              legend=dict(
-                  title="Status Milestone & Realisasi",
-                  orientation="h",
-                  x=-0.3,
-                  y=-0.2,
-                  xanchor="left",
-                  yanchor="top",
+              (
+                  "merah",
+                  f"Realisasi (Lebih Lambat) — {pct_merah:.2f}%",
+                  "#dc2626",
+                  "Titik Realisasi (Lewat Bar Plan)",
               ),
-          )
-          st.plotly_chart(
-              fig, use_container_width=True, key="gantt_jadwal_aktivitas"
-          )
+          ]:
+            df_sub = df_markers[df_markers["Status_Posisi_Bar"] == status_key]
+            if not df_sub.empty:
+              fig.add_trace(
+                  go.Scatter(
+                      x=df_sub["Realisasi_Tgl"],
+                      y=df_sub["Deskripsi"],
+                      mode="markers",
+                      name=name_lbl,
+                      marker=dict(
+                          color=clr,
+                          size=7,
+                          line=dict(color="black", width=0.5),
+                      ),
+                      customdata=list(
+                          zip(
+                              df_sub["Nomor PR"],
+                              df_sub["Tgl_Str"],
+                              df_sub["Durasi_Hover_Text"],
+                              df_sub["PO_Str"],
+                          )
+                      ),
+                      hovertemplate=(
+                          f"<b>{hover_title}</b><br>"
+                          "Nomor PR: %{customdata[0]}<br>"
+                          "Tahapan: %{y}<br>"
+                          "Tanggal: <b>%{customdata[1]}</b><br>"
+                          "<b>%{customdata[2]}</b> (Plan PO:"
+                          " %{customdata[3]})<extra></extra>"
+                      ),
+                  )
+              )
 
-        # --- RINGKASAN INFO TANGGAL & PROGRES PR ---
-        st.markdown("### 📌 Informasi Ringkasan Tanggal Proses PR")
-
-        pr_progres_map = {}
-        pr_terbit_po_count = 0
-        total_pr_created = 0.0
-        total_po_created = 0.0
-
-        for pr_key, grp_all in df_all.groupby("Nomor PR", sort=False):
-          grp_reset = grp_all.reset_index(drop=True)
-          t_capai, t_total, pct_single = hitung_progres_pr(grp_reset)
-          pr_progres_map[pr_key] = (t_capai, t_total, pct_single)
-
-          first_row = grp_reset.iloc[0]
-          total_pr_created += float(first_row.get("Nilai_PR_Num", 0.0) or 0.0)
-          total_po_created += float(first_row.get("Nilai_PO_Num", 0.0) or 0.0)
-
-          if pd.notna(first_row.get("Tgl_Real_PO")) and bool(
-              str(first_row.get("Nomor_PO_Terbit", "")).strip()
-          ):
-            pr_terbit_po_count += 1
-
-        total_pr_all = len(pr_progres_map)
-        overall_progres_pct = (
-            sum(item[2] for item in pr_progres_map.values()) / total_pr_all
-            if total_pr_all > 0
-            else 0.0
+        urutan_deskripsi = df_filtered["Deskripsi"].drop_duplicates().tolist()
+        fig.update_yaxes(
+            categoryorder="array",
+            categoryarray=urutan_deskripsi,
+            autorange="reversed",
+        )
+        fig.update_layout(
+            plot_bgcolor="white",
+            font=dict(size=11),
+            margin=dict(t=15, b=110, l=15, r=15),
+            xaxis=dict(
+                showgrid=True, gridcolor="#e2e8f0", tickformat="%d %b %Y"
+            ),
+            legend=dict(
+                title="Status Milestone & Realisasi",
+                orientation="h",
+                x=0,
+                y=-0.22,
+                xanchor="left",
+                yanchor="top",
+            ),
+        )
+        st.plotly_chart(
+            fig, use_container_width=True, key="gantt_jadwal_aktivitas"
         )
 
-        m1, m2, m3, m4 = st.columns([0.85, 0.85, 1.15, 1.15])
-        m1.metric(
-            "📊 Overall Progress PR",
-            f"{overall_progres_pct:.2f}%",
-            f"Total {total_pr_all} PR",
-        )
-        m2.metric(
-            "✅ PR Terbit PO",
-            f"{pr_terbit_po_count} PR",
-            f"dari {total_pr_all} PR",
-        )
-        m3.metric("💵 Total PR Created", f"USD {total_pr_created:,.2f}")
-        m4.metric("🧾 Total PO Created", f"USD {total_po_created:,.2f}")
+        st.markdown("### 📌 Informasi Ringkasan Proses Pengadaan")
 
-        st.write("")
-        hari_ini = pd.Timestamp.now().normalize()
+        resume_lines = [
+            "**RESUME**",
+            "**PR Created**",
+            (
+                "• **Overall progress dari total"
+                f" {resume_stats['created_pr_count']} nomor PR dalam proses:"
+                f" {resume_stats['overall_progres_created_pct']:.2f}%**"
+            ),
+            (
+                f"• **Terdapat {resume_stats['pr_terbit_po_count']} nomor PR"
+                " yang sudah terbit menjadi PO.**"
+            ),
+            (
+                "• **Total PR created: USD"
+                f" {resume_stats['total_pr_created']:,.2f}**"
+            ),
+            (
+                "• **Total PO created: USD"
+                f" {resume_stats['total_po_created']:,.2f}**"
+            ),
+        ]
+        if resume_stats["drafted_pr_count"] > 0:
+          resume_lines.extend([
+              "",
+              "**PR Drafted**",
+              (
+                  "• **Plan create PR sejumlah"
+                  f" {resume_stats['drafted_pr_count']} nomor PR.**"
+              ),
+              (
+                  "• **Total nilai plan create PR: USD"
+                  f" {resume_stats['total_pr_drafted']:,.2f}**"
+              ),
+          ])
+        st.success("  \n".join(resume_lines))
 
         for pr in selected_pr:
           df_pr_group = df_filtered[df_filtered["Nomor PR"] == pr].reset_index(
@@ -705,28 +1566,36 @@ if uploaded_file is not None:
           if df_pr_group.empty:
             continue
 
-          first_pr_row = df_pr_group.iloc[0]
-          tgl_mulai_dt = first_pr_row["Plan"]
-          tgl_mulai_total = tgl_mulai_dt.strftime("%d %B %Y")
-          tgl_selesai_total = df_pr_group.iloc[-1]["Selesai"].strftime(
-              "%d %B %Y"
+          first_row = df_pr_group.iloc[0]
+          last_row = df_pr_group.iloc[-1]
+          tgl_mulai_dt = first_row["Plan"]
+          tgl_mulai_total = (
+              tgl_mulai_dt.strftime("%d %B %Y") if pd.notna(tgl_mulai_dt) else "-"
+          )
+          tgl_selesai_total = (
+              last_row["Selesai"].strftime("%d %B %Y")
+              if pd.notna(last_row["Selesai"])
+              else "-"
           )
 
-          pr_safe = _sanitize_text(pr, max_len=64)
-          header_pr_str = str(first_pr_row.get("Header_PR", "")).strip()
-          tgl_plan_po = first_pr_row["Tgl_Plan_PO"]
-          tgl_po_plan = first_pr_row["Tgl_Akhir_PO"]
-          tgl_po_real = first_pr_row["Tgl_Real_PO"]
-          no_po_terbit = _sanitize_text(
-              first_pr_row.get("Nomor_PO_Terbit", ""), max_len=64
-          )
-          nilai_pr_str = str(first_pr_row.get("Nilai_PR_USD", "")).strip()
-          nilai_po_str = str(first_pr_row.get("Nilai_PO_USD", "")).strip()
+          header_pr_str = first_row["Header_PR"]
+          sign_fac_str = first_row["Sign_FAC"]
+          sumber_jadwal_str = first_row["Sumber_Jadwal"]
+          ket_pr_str = first_row["Keterangan_PR"]
+          tgl_plan_po = first_row["Tgl_Plan_PO"]
+          tgl_po_plan = first_row["Tgl_Akhir_PO"]
+          tgl_po_real = first_row["Tgl_Real_PO"]
+          no_po_terbit = first_row["Nomor_PO_Terbit"]
+          nilai_pr_str = first_row["Nilai_PR_USD"]
+          nilai_po_str = first_row["Nilai_PO_USD"]
 
+          ref_end_dt = (
+              tgl_po_plan if pd.notna(tgl_po_plan) else last_row["Selesai"]
+          )
           total_hari = (
-              (tgl_po_plan - tgl_mulai_dt).days
-              if pd.notna(tgl_po_plan)
-              else (df_pr_group.iloc[-1]["Selesai"] - tgl_mulai_dt).days
+              int((ref_end_dt - tgl_mulai_dt).days)
+              if pd.notna(ref_end_dt) and pd.notna(tgl_mulai_dt)
+              else 0
           )
 
           if pd.notna(tgl_po_real):
@@ -747,18 +1616,15 @@ if uploaded_file is not None:
           delivery_mask = (
               df_pr_group["Deskripsi"]
               .str.lower()
-              .str.contains(
-                  r"u_delivery|u_delivered|21_delivered|delivery\s*time",
-                  regex=True,
-              )
+              .str.contains(RE_DELIVERY, regex=True, na=False)
           )
           if delivery_mask.any():
-            tgl_real_delivery = df_pr_group.loc[
+            tgl_real_del = df_pr_group.loc[
                 delivery_mask, "Realisasi_Tgl"
             ].iloc[-1]
             tgl_real_delivery_str = (
-                tgl_real_delivery.strftime("%d %B %Y")
-                if pd.notna(tgl_real_delivery)
+                tgl_real_del.strftime("%d %B %Y")
+                if pd.notna(tgl_real_del)
                 else "Masih On Progres Proses Pengadaan"
             )
           else:
@@ -767,7 +1633,7 @@ if uploaded_file is not None:
           gr_mask = (
               df_pr_group["Deskripsi"]
               .str.lower()
-              .str.contains(r"v_goods\s*receipt|goods\s*receipt", regex=True)
+              .str.contains(RE_GOODS_RECEIPT, regex=True, na=False)
           )
           if gr_mask.any():
             tgl_real_gr = df_pr_group.loc[gr_mask, "Realisasi_Tgl"].iloc[-1]
@@ -799,426 +1665,890 @@ if uploaded_file is not None:
               persen_progres_pr >= 90.0 and bool(no_po_terbit)
           )
 
-          with st.container(border=True):
-            col_head, col_prog = st.columns([3, 1.2])
-            with col_head:
-              judul_pr = f"#### 📌 Nomor PR: {pr_safe}"
-              if header_pr_str:
-                judul_pr += f" — {header_pr_str}"
-              st.markdown(judul_pr)
-            with col_prog:
-              st.progress(
-                  min(max(persen_progres_pr / 100.0, 0.0), 1.0),
-                  text=f"Progres: {persen_progres_pr:.1f}%",
-              )
-
-            baris_info = []
-            if nilai_pr_str:
-              baris_info.append(f"**Nilai PR (USD): {nilai_pr_str}**")
-
-            baris_info.extend([
-                status_progres_line,
-                f"• Tanggal Mulai Proses (Pra Tender): **{tgl_mulai_total}**",
-                f"• Tanggal Target Plan Goods Receipt: **{tgl_selesai_total}**",
-                (
-                    "• Planned Durasi Proses (Pra Tender - Terbit PO):"
-                    f" **{total_hari}** hari"
-                ),
-            ])
-
-            if (
-                po_sudah_terbit
-                and pd.notna(tgl_po_real)
-                and pd.notna(tgl_mulai_dt)
-            ):
-              total_hari_real = int((tgl_po_real - tgl_mulai_dt).days)
-              baris_info.append(
-                  "• Realisasi Durasi Proses (Pra Tender - Terbit PO):"
-                  f" **{total_hari_real}** hari"
-              )
-
-            if persen_progres_pr >= 90.0 and no_po_terbit:
-              baris_info.append(f"**Nomor PO: {no_po_terbit}**")
-              nilai_po_tampil = (
-                  nilai_po_str if nilai_po_str else "Nilai PO belum diinput"
-              )
-              baris_info.append(f"**Nilai PO (USD): {nilai_po_tampil}**")
-
-            baris_info.extend([
-                f"• {tgl_po_str}",
-                f"• **Delivery Time Sesuai PO: {tgl_real_delivery_str}**",
-                f"• **Goods Receipt (V_Goods Receipt): {tgl_real_gr_str}**",
-            ])
-
-            if po_sudah_terbit:
-              st.success("  \n".join(baris_info))
-            else:
-              st.info("  \n".join(baris_info))
-
-            # Evaluasi warning
-            is_none_mask = (
-                df_pr_group["Realisasi_Is_None"]
-                if "Realisasi_Is_None" in df_pr_group.columns
-                else pd.Series([False] * len(df_pr_group))
+          label_sumber = (
+              " (Jadwal Penyesuaian)"
+              if sumber_jadwal_str == "penyesuaian"
+              else ""
+          )
+          baris_info = [f"**Nomor PR: {pr}{label_sumber}**"]
+          if sign_fac_str:
+            status_fac_ket = (
+                "PR Pengganti / Penyesuaian"
+                if sumber_jadwal_str == "penyesuaian"
+                else "Tidak Dilanjutkan (Diganti PR Penyesuaian)"
             )
-            sudah_terlewati_mask = (
-                df_pr_group.index < int(last_valid_idx)
-                if last_valid_idx is not None
-                else pd.Series([False] * len(df_pr_group))
-            )
-            df_pr_warn = df_pr_group[
-                ~(is_none_mask | sudah_terlewati_mask)
-            ].copy()
+            baris_info.append(f"**Sign: {sign_fac_str} ({status_fac_ket})**")
+          if header_pr_str:
+            baris_info.append(f"**Header: {header_pr_str}**")
+          if nilai_pr_str:
+            baris_info.append(f"**Nilai PR (USD): {nilai_pr_str}**")
 
-            plan_a_dt = first_pr_row["Plan_A_Pra_Tender"]
-            plan_a_norm = (
-                plan_a_dt.normalize() if pd.notna(plan_a_dt) else pd.NaT
-            )
-            selisih_hari_a = (
-                int((hari_ini - plan_a_norm).days)
-                if pd.notna(plan_a_norm)
-                else None
+          baris_info.extend([
+              status_progres_line,
+              f"• Tanggal Mulai Proses (Pra Tender): **{tgl_mulai_total}**",
+              f"• Tanggal Target Plan Goods Receipt: **{tgl_selesai_total}**",
+              (
+                  "• Planned Durasi Proses (Pra Tender - Terbit PO):"
+                  f" **{total_hari}** hari"
+              ),
+          ])
+
+          if (
+              po_sudah_terbit
+              and pd.notna(tgl_po_real)
+              and pd.notna(tgl_mulai_dt)
+          ):
+            total_hari_real = int((tgl_po_real - tgl_mulai_dt).days)
+            baris_info.append(
+                "• Realisasi Durasi Proses (Pra Tender - Terbit PO):"
+                f" **{total_hari_real}** hari"
             )
 
-            belum_real_sampai_hari_ini = df_pr_warn[
-                df_pr_warn["Realisasi_Tgl"].isna()
-                & df_pr_warn["Plan"].notna()
-                & (df_pr_warn["Plan"].dt.normalize() <= hari_ini)
-            ]
+          if persen_progres_pr >= 90.0 and no_po_terbit:
+            baris_info.append(f"**Nomor PO: {no_po_terbit}**")
+            baris_info.append(
+                "**Nilai PO (USD):"
+                f" {nilai_po_str or 'Nilai PO belum diinput'}**"
+            )
 
-            tahapan_belum_muncul = []
-            for _, r_w in belum_real_sampai_hari_ini.iterrows():
-              desc_bersih = " ".join(str(r_w.get("Deskripsi", "")).split())
-              plan_tgl_str = (
-                  r_w["Plan"].strftime("%d %b %Y")
-                  if pd.notna(r_w["Plan"])
-                  else "-"
+          baris_info.extend([
+              f"• {tgl_po_str}",
+              f"• **Delivery Time Sesuai PO: {tgl_real_delivery_str}**",
+              f"• **Goods Receipt (V_Goods Receipt): {tgl_real_gr_str}**",
+          ])
+
+          (st.success if po_sudah_terbit else st.info)("  \n".join(baris_info))
+
+          catatan_ket_lines = []
+          if ket_pr_str:
+            catatan_ket_lines.append(f"• **Keterangan PR:** {ket_pr_str}")
+          ket_rows = df_pr_group[df_pr_group["Keterangan_Jadwal"] != ""]
+          catatan_ket_lines.extend(
+              f"• **{d}:** {k}"
+              for d, k in zip(
+                  ket_rows["Deskripsi"], ket_rows["Keterangan_Jadwal"]
               )
-              if desc_bersih:
-                tahapan_belum_muncul.append(
-                    f"{desc_bersih} (Plan: {plan_tgl_str})"
-                )
+          )
+          if catatan_ket_lines:
+            st.warning(
+                f"**Catatan Keterangan (Nomor PR: {pr})**  \n"
+                + "  \n".join(catatan_ket_lines)
+            )
 
-            warning_lines = []
-            tampilkan_warning = False
+          is_none_mask = df_pr_group["Realisasi_Is_None"]
+          sudah_terlewati_mask = (
+              df_pr_group.index < int(last_valid_idx)
+              if last_valid_idx is not None
+              else pd.Series(False, index=df_pr_group.index)
+          )
+          df_pr_warn = df_pr_group[~(is_none_mask | sudah_terlewati_mask)]
 
-            if (
-                pd.notna(plan_a_norm)
-                and selisih_hari_a is not None
-                and selisih_hari_a >= 0
-            ):
-              tampilkan_warning = True
+          plan_a_dt = first_row["Plan_A_Pra_Tender"]
+          plan_a_norm = (
+              plan_a_dt.normalize() if pd.notna(plan_a_dt) else pd.NaT
+          )
+          selisih_hari_a = (
+              int((hari_ini - plan_a_norm).days)
+              if pd.notna(plan_a_norm)
+              else None
+          )
+
+          belum_real_df = df_pr_warn[
+              df_pr_warn["Realisasi_Tgl"].isna()
+              & df_pr_warn["Plan"].notna()
+              & (df_pr_warn["Plan"].dt.normalize() <= hari_ini)
+          ]
+          tahapan_belum_muncul = [
+              f"{desc} (Plan: {p_dt.strftime('%d %b %Y')})"
+              for desc, p_dt in zip(
+                  belum_real_df["Deskripsi"], belum_real_df["Plan"]
+              )
+              if desc
+          ]
+
+          warning_lines = []
+          if (
+              pd.notna(plan_a_norm)
+              and selisih_hari_a is not None
+              and selisih_hari_a >= 0
+          ):
+            warning_lines.append(
+                "• Selisih tanggal hari ini"
+                f" ({hari_ini.strftime('%d %b %Y')}) terhadap Plan A_Pra Tender:"
+                f" **{selisih_hari_a} hari**"
+            )
+            if tahapan_belum_muncul:
               warning_lines.append(
-                  "• Selisih tanggal hari ini"
-                  f" ({hari_ini.strftime('%d %b %Y')}) terhadap Plan A_Pra Tender:"
-                  f" **{selisih_hari_a} hari**"
+                  "• Tahapan yang belum terealisasi sampai hari ini"
+                  " (dibandingkan tanggal Plan): **"
+                  + ", ".join(tahapan_belum_muncul)
+                  + "**"
               )
-              if tahapan_belum_muncul:
-                warning_lines.append(
-                    "• Tahapan yang belum terealisasi sampai hari ini"
-                    " (dibandingkan tanggal Plan): **"
-                    + ", ".join(tahapan_belum_muncul)
-                    + "**"
-                )
 
-            if pd.notna(tgl_po_real) and pd.notna(tgl_plan_po):
-              selisih_po = int((tgl_po_real - tgl_plan_po).days)
-              if selisih_po > 0:
-                tampilkan_warning = True
-                warning_lines.append(
-                    "• Selisih Realisasi PO terhadap Plan PO:"
-                    f" **+{selisih_po} hari** (lewat dari Plan PO)"
-                )
+          if pd.notna(tgl_po_real) and pd.notna(tgl_plan_po):
+            selisih_po = int((tgl_po_real - tgl_plan_po).days)
+            if selisih_po > 0:
+              warning_lines.append(
+                  "• Selisih Realisasi PO terhadap Plan PO:"
+                  f" **+{selisih_po} hari** (lewat dari Plan PO)"
+              )
 
-            if tampilkan_warning:
-              st.error("  \n".join(warning_lines))
+          if warning_lines:
+            st.error("  \n".join(warning_lines))
 
-      # --- TAB 2: RESUME TABEL JADWAL ---
-      with tab_tabel:
-        with st.container(border=True):
-          st.subheader("📄 Detail Jadwal Tahapan untuk PR")
-          df_display = df_filtered[[
-              "Nomor PR",
-              "Deskripsi",
-              "Hari",
-              "Plan",
-              "Selesai",
-              "Realisasi_Tgl",
-              "Posisi_Realisasi",
-              "Durasi_Hover_Text",
-              "Milestone",
-          ]].reset_index(drop=True)
-          df_display.index = range(1, len(df_display) + 1)
-
-          for col_tgl in ["Plan", "Selesai", "Realisasi_Tgl"]:
-            df_display[col_tgl] = (
-                pd.to_datetime(df_display[col_tgl], errors="coerce")
-                .dt.strftime("%d %b %Y")
-                .fillna("-")
-            )
-
-          st.dataframe(
-              df_display, use_container_width=True, key="tabel_detail_pr"
-          )
-
-      # --- TAB 3: GRAFIK AKUMULASI PLAN VS REALISASI V_GOODS RECEIPT ---
+      # =======================================================================
+      # TAB 3: GRAFIK AKUMULASI PLAN VS REALISASI V_GOODS RECEIPT
+      # =======================================================================
       with tab_gr_kurva:
-        with st.container(border=True):
-          st.subheader("📈 Plan GR berdasarkan Nilai PR vs Realisasi Nilai PO")
+        st.title("Plan GR berdasarkan Nilai PR vs Realisasi Nilai PO")
 
-          gr_all_mask = (
-              df_all["Deskripsi"]
-              .str.lower()
-              .str.contains(r"v_goods\s*receipt|goods\s*receipt", regex=True)
-          )
-          df_gr_all = (
-              df_all.loc[gr_all_mask]
+        def _extract_gr_df(df_src: pd.DataFrame) -> pd.DataFrame:
+          df_out = (
+              df_src[
+                  df_src["Deskripsi"]
+                  .str.lower()
+                  .str.contains(RE_GOODS_RECEIPT, regex=True, na=False)
+              ]
               .drop_duplicates(subset=["Nomor PR"], keep="last")
               .copy()
           )
+          if not df_out.empty:
+            df_out["Tgl_Plan_GR"] = df_out["Selesai"].fillna(df_out["Plan"])
+          return df_out
 
-          df_pr_unique_all = df_all.drop_duplicates(
-              subset=["Nomor PR"], keep="first"
+        def _calc_total_pr(df_src: pd.DataFrame) -> float:
+          return float(
+              df_src.drop_duplicates(subset=["Nomor PR"], keep="first")[
+                  "Nilai_PR_Num"
+              ].sum()
           )
-          total_nilai_pr_all = float(df_pr_unique_all["Nilai_PR_Num"].sum())
 
-          if df_gr_all.empty or total_nilai_pr_all <= 0:
+        has_fac = fac_bundle["has_fac"]
+        fac_code_set = fac_bundle["fac_code_set"]
+        fac_pr_set = fac_bundle["fac_pr_set"]
+        df_adj_matched = fac_bundle["df_adj_matched"]
+        df_active_merged = fac_bundle["df_active_merged"]
+
+        df_gr_all = _extract_gr_df(df_all)
+        total_nilai_pr_all = _calc_total_pr(df_all)
+        df_gr_active = _extract_gr_df(df_active_merged)
+        total_nilai_pr_active = _calc_total_pr(df_active_merged)
+
+        if df_gr_all.empty or total_nilai_pr_all <= 0:
+          st.info(
+              "Data V_Goods Receipt atau Nilai PR belum tersedia untuk"
+              " menampilkan grafik akumulasi."
+          )
+        else:
+
+          def _valid_period_df(df_in: pd.DataFrame, date_col: str) -> pd.DataFrame:
+            df_v = df_in.dropna(subset=[date_col]).copy()
+            df_v["Bulan_Period"] = df_v[date_col].dt.to_period("M")
+            return df_v
+
+          df_gr_plan_valid = _valid_period_df(df_gr_all, "Tgl_Plan_GR")
+          df_gr_real_valid = _valid_period_df(df_gr_all, "Realisasi_Tgl")
+          df_gr_active_plan_valid = _valid_period_df(
+              df_gr_active, "Tgl_Plan_GR"
+          )
+
+          all_periods = (
+              df_gr_plan_valid["Bulan_Period"].tolist()
+              + df_gr_real_valid["Bulan_Period"].tolist()
+              + df_gr_active_plan_valid["Bulan_Period"].tolist()
+          )
+
+          if not all_periods:
             st.info(
-                "Data V_Goods Receipt atau Nilai PR belum tersedia untuk"
-                " menampilkan grafik akumulasi."
+                "Tanggal Plan maupun Realisasi V_Goods Receipt belum terisi."
             )
           else:
-            df_gr_all["Tgl_Plan_GR"] = df_gr_all["Selesai"].fillna(
-                df_gr_all["Plan"]
+            period_range = pd.period_range(
+                start=min(all_periods), end=max(all_periods), freq="M"
             )
-            df_gr_plan_valid = df_gr_all.dropna(subset=["Tgl_Plan_GR"]).copy()
-            df_gr_real_valid = df_gr_all.dropna(subset=["Realisasi_Tgl"]).copy()
+            bulan_labels = [_format_bulan_tahun_en(p) for p in period_range]
 
-            df_gr_plan_valid["Bulan_Period"] = df_gr_plan_valid[
-                "Tgl_Plan_GR"
-            ].dt.to_period("M")
-            df_gr_real_valid["Bulan_Period"] = df_gr_real_valid[
-                "Realisasi_Tgl"
-            ].dt.to_period("M")
-
-            all_periods = []
-            if not df_gr_plan_valid.empty:
-              all_periods.extend(df_gr_plan_valid["Bulan_Period"].tolist())
-            if not df_gr_real_valid.empty:
-              all_periods.extend(df_gr_real_valid["Bulan_Period"].tolist())
-
-            if not all_periods:
-              st.info(
-                  "Tanggal Plan maupun Realisasi V_Goods Receipt belum terisi."
+            def _agg_monthly(df_v: pd.DataFrame, val_col: str):
+              m_ser = (
+                  df_v.groupby("Bulan_Period")[val_col]
+                  .sum()
+                  .reindex(period_range, fill_value=0.0)
               )
+              return m_ser, m_ser.cumsum()
+
+            plan_monthly, plan_cum = _agg_monthly(
+                df_gr_plan_valid, "Nilai_PR_Num"
+            )
+            plan_cum_vals = plan_cum.astype(float).tolist()
+            plan_pct_vals = [
+                (v / total_nilai_pr_all) * 100.0 for v in plan_cum_vals
+            ]
+
+            if total_nilai_pr_active > 0:
+              adj_plan_monthly, adj_cum = _agg_monthly(
+                  df_gr_active_plan_valid, "Nilai_PR_Num"
+              )
+              adj_cum_vals = adj_cum.astype(float).tolist()
+              adj_pct_vals = [
+                  (v / total_nilai_pr_active) * 100.0 for v in adj_cum_vals
+              ]
             else:
-              min_period = min(all_periods)
-              max_period = max(all_periods)
-              period_range = pd.period_range(
-                  start=min_period, end=max_period, freq="M"
-              )
+              adj_plan_monthly = pd.Series(0.0, index=period_range)
+              adj_cum_vals = [0.0] * len(period_range)
+              adj_pct_vals = [0.0] * len(period_range)
 
-              plan_monthly = (
-                  df_gr_plan_valid.groupby("Bulan_Period")["Nilai_PR_Num"]
-                  .sum()
-                  .reindex(period_range, fill_value=0.0)
-              )
-              real_monthly = (
-                  df_gr_real_valid.groupby("Bulan_Period")["Nilai_PO_Num"]
-                  .sum()
-                  .reindex(period_range, fill_value=0.0)
-              )
+            real_monthly, real_cum = _agg_monthly(
+                df_gr_real_valid, "Nilai_PO_Num"
+            )
+            max_real_period = (
+                df_gr_real_valid["Bulan_Period"].max()
+                if not df_gr_real_valid.empty
+                else None
+            )
+            real_cum_vals = [
+                float(real_cum.loc[p])
+                if (max_real_period is not None and p <= max_real_period)
+                else None
+                for p in period_range
+            ]
+            denom_pr_adj = (
+                total_nilai_pr_active
+                if total_nilai_pr_active > 0
+                else total_nilai_pr_all
+            )
+            real_pct_vals = [
+                (v / total_nilai_pr_all) * 100.0 if v is not None else None
+                for v in real_cum_vals
+            ]
+            real_pct_adj_vals = [
+                (v / denom_pr_adj) * 100.0 if v is not None else None
+                for v in real_cum_vals
+            ]
 
-              plan_cum = plan_monthly.cumsum()
-              real_cum = real_monthly.cumsum()
+            is_changed_pts = [
+                abs(adj_cum_vals[i] - plan_cum_vals[i]) > 1e-6
+                for i in range(len(period_range))
+            ]
 
-              max_real_period = (
-                  df_gr_real_valid["Bulan_Period"].max()
-                  if not df_gr_real_valid.empty
-                  else None
-              )
+            fig_gr = go.Figure()
 
-              bulan_labels = [_format_bulan_tahun_en(p) for p in period_range]
-              plan_cum_vals = [float(plan_cum.loc[p]) for p in period_range]
-              real_cum_vals = [
-                  float(real_cum.loc[p])
-                  if (max_real_period is not None and p <= max_real_period)
-                  else None
-                  for p in period_range
-              ]
-
-              plan_pct_vals = [
-                  (val / total_nilai_pr_all) * 100 for val in plan_cum_vals
-              ]
-              real_pct_vals = [
-                  (val / total_nilai_pr_all) * 100 if val is not None else None
-                  for val in real_cum_vals
-              ]
-
-              fig_gr = go.Figure()
-              fig_gr.add_trace(
-                  go.Scatter(
-                      x=bulan_labels,
-                      y=plan_cum_vals,
-                      mode="lines+markers+text",
-                      name="Plan V_Goods Receipt (Akumulasi Nilai PR)",
-                      line=dict(color="#2563eb", width=3),
-                      marker=dict(size=8),
-                      text=[f"{pct:.1f}%" for pct in plan_pct_vals],
-                      textposition="top center",
-                      customdata=list(
-                          zip(
-                              [
-                                  float(plan_monthly.loc[p])
-                                  for p in period_range
-                              ],
-                              plan_pct_vals,
-                          )
-                      ),
-                      hovertemplate=(
-                          "<b>Plan V_Goods Receipt</b><br>"
-                          "Bulan: %{x}<br>"
-                          "Nilai PR Bulan Ini: <b>USD %{customdata[0]:,.2f}</b><br>"
-                          "Akumulasi Nilai PR: <b>USD %{y:,.2f}</b><br>"
-                          "Persentase vs Total PR: <b>%{customdata[1]:.2f}%</b>"
-                          "<extra></extra>"
-                      ),
-                  )
-              )
-
-              fig_gr.add_trace(
-                  go.Scatter(
-                      x=bulan_labels,
-                      y=real_cum_vals,
-                      mode="lines+markers+text",
-                      name="Realisasi V_Goods Receipt (Akumulasi Nilai PO)",
-                      line=dict(color="#16a34a", width=3),
-                      marker=dict(size=8),
-                      connectgaps=False,
-                      text=[
-                          f"{pct:.1f}%" if pct is not None else ""
-                          for pct in real_pct_vals
-                      ],
-                      textposition="bottom center",
-                      customdata=list(
-                          zip(
-                              [
-                                  float(real_monthly.loc[p])
-                                  for p in period_range
-                              ],
-                              [
-                                  pct if pct is not None else 0.0
-                                  for pct in real_pct_vals
-                              ],
-                          )
-                      ),
-                      hovertemplate=(
-                          "<b>Realisasi V_Goods Receipt</b><br>"
-                          "Bulan: %{x}<br>"
-                          "Nilai PO Bulan Ini: <b>USD %{customdata[0]:,.2f}</b><br>"
-                          "Akumulasi Nilai PO: <b>USD %{y:,.2f}</b><br>"
-                          "Persentase vs Total PR: <b>%{customdata[1]:.2f}%</b>"
-                          "<extra></extra>"
-                      ),
-                  )
-              )
-
-              fig_gr.update_layout(
-                  xaxis_title=" ",
-                  yaxis_title="Akumulasi Nilai (USD)",
-                  yaxis=dict(
-                      tickprefix="USD ",
-                      tickformat=",.0f",
-                      showgrid=True,
-                      gridcolor="#e2e8f0",
-                  ),
-                  xaxis=dict(showgrid=True, gridcolor="#e2e8f0"),
-                  plot_bgcolor="white",
-                  hovermode="x unified",
-                  legend=dict(
-                      orientation="h",
-                      yanchor="bottom",
-                      y=1.02,
-                      xanchor="right",
-                      x=1,
-                  ),
-                  margin=dict(t=80, b=50),
-              )
-              st.plotly_chart(
-                  fig_gr, use_container_width=True, key="chart_akumulasi_gr"
-              )
-
-              poin1_lines = ["**Daftar Plan Goods Receipt**"]
-              for p in period_range:
-                lbl_bln = _format_bulan_tahun_en(p)
-                items_pr = df_gr_plan_valid[
-                    df_gr_plan_valid["Bulan_Period"] == p
-                ]
-                if not items_pr.empty:
-                  poin1_lines.append("")
-                  poin1_lines.append(f"**{lbl_bln}**")
-                  for idx_item, (_, r_item) in enumerate(
-                      items_pr.iterrows(), start=1
-                  ):
-                    no_pr_item = str(r_item.get("Nomor PR", "")).strip()
-                    hdr_item = str(r_item.get("Header_PR", "")).strip()
-                    judul_pengadaan = (
-                        hdr_item if hdr_item else "(Judul tidak tersedia)"
-                    )
-                    poin1_lines.append(
-                        f"{idx_item}. Nomor PR {no_pr_item} pengadaan"
-                        f" {judul_pengadaan}"
-                    )
-
-              st.info("  \n".join(poin1_lines))
-
-              poin2_lines = [
-                  "**Realisasi Goods Receipt tanggal"
-                  f" {hari_ini.strftime('%d %B %Y')}**",
-              ]
-              ada_item_gr = False
-              for p in period_range:
-                lbl_bln = _format_bulan_tahun_en(p)
-                items_gr = df_gr_real_valid[
-                    df_gr_real_valid["Bulan_Period"] == p
-                ]
-                if not items_gr.empty:
-                  ada_item_gr = True
-                  poin2_lines.append("")
-                  poin2_lines.append(f"**{lbl_bln}**")
-                  for idx_item, (_, r_item) in enumerate(
-                      items_gr.iterrows(), start=1
-                  ):
-                    no_po_item = (
-                        str(r_item.get("Nomor_PO_Terbit", "")).strip() or "-"
-                    )
-                    no_pr_item = str(r_item.get("Nomor PR", "")).strip()
-                    hdr_item = str(r_item.get("Header_PR", "")).strip()
-                    judul_pengadaan = (
-                        hdr_item if hdr_item else "(Judul tidak tersedia)"
-                    )
-                    poin2_lines.append(
-                        f"{idx_item}. Nomor PO {no_po_item} atas Nomor PR"
-                        f" {no_pr_item} pengadaan {judul_pengadaan}"
-                    )
-
-              if not ada_item_gr:
-                poin2_lines.append("")
-                poin2_lines.append(
-                    "Belum ada Nomor PO yang terealisasi Goods Receipt."
+            fig_gr.add_trace(
+                go.Scatter(
+                    x=bulan_labels,
+                    y=plan_cum_vals,
+                    mode="lines+markers+text",
+                    name="Plan V_Goods Receipt (Akumulasi Nilai PR)",
+                    line=dict(color="#2563eb", width=3),
+                    marker=dict(color="#2563eb", size=8),
+                    text=[f"{pct:.1f}%" for pct in plan_pct_vals],
+                    textposition="top center",
+                    customdata=list(
+                        zip(plan_monthly.tolist(), plan_pct_vals)
+                    ),
+                    hovertemplate=(
+                        "<b>Plan V_Goods Receipt (Awal)</b><br>"
+                        "Bulan: %{x}<br>"
+                        "Nilai PR Bulan Ini: <b>USD %{customdata[0]:,.2f}</b><br>"
+                        "Akumulasi Nilai PR: <b>USD %{y:,.2f}</b><br>"
+                        "Persentase vs Total PR Awal: <b>%{customdata[1]:.2f}%</b>"
+                        "<extra></extra>"
+                    ),
                 )
+            )
 
-              st.success("  \n".join(poin2_lines))
+            for i in range(len(bulan_labels) - 1):
+              seg_changed = is_changed_pts[i] or is_changed_pts[i + 1]
+              fig_gr.add_trace(
+                  go.Scatter(
+                      x=[bulan_labels[i], bulan_labels[i + 1]],
+                      y=[adj_cum_vals[i], adj_cum_vals[i + 1]],
+                      mode="lines",
+                      name="Plan V_Goods Receipt Penyesuaian (FAC)",
+                      legendgroup="fac_adj",
+                      showlegend=False,
+                      line=dict(
+                          color="#dc2626" if seg_changed else "#2563eb",
+                          width=3,
+                          dash="solid" if has_fac else "dot",
+                      ),
+                      hoverinfo="skip",
+                  )
+              )
+
+            fig_gr.add_trace(
+                go.Scatter(
+                    x=bulan_labels,
+                    y=adj_cum_vals,
+                    mode="markers+text",
+                    name="Plan V_Goods Receipt Penyesuaian (FAC)",
+                    legendgroup="fac_adj",
+                    showlegend=False,
+                    marker=dict(
+                        color=[
+                            "#dc2626" if chg else "#2563eb"
+                            for chg in is_changed_pts
+                        ],
+                        size=8,
+                    ),
+                    text=[f"{pct:.1f}%" for pct in adj_pct_vals],
+                    textposition="bottom right",
+                    customdata=list(
+                        zip(adj_plan_monthly.tolist(), adj_pct_vals)
+                    ),
+                    hovertemplate=(
+                        "<b>Plan V_Goods Receipt Penyesuaian (FAC)</b><br>"
+                        "Bulan: %{x}<br>"
+                        "Nilai PR Bulan Ini: <b>USD %{customdata[0]:,.2f}</b><br>"
+                        "Akumulasi Nilai PR Penyesuaian: <b>USD %{y:,.2f}</b><br>"
+                        "Persentase vs Total PR Penyesuaian: <b>%{customdata[1]:.2f}%</b>"
+                        "<extra></extra>"
+                    ),
+                )
+            )
+
+            fig_gr.add_trace(
+                go.Scatter(
+                    x=[None],
+                    y=[None],
+                    mode="lines+markers",
+                    name="Plan V_Goods Receipt Penyesuaian (FAC)",
+                    legendgroup="fac_adj",
+                    showlegend=True,
+                    line=dict(
+                        color="#dc2626",
+                        width=3,
+                        dash="solid" if has_fac else "dot",
+                    ),
+                    marker=dict(color="#dc2626", size=8),
+                    hoverinfo="skip",
+                )
+            )
+
+            fig_gr.add_trace(
+                go.Scatter(
+                    x=bulan_labels,
+                    y=real_cum_vals,
+                    mode="lines+markers+text",
+                    name="Realisasi V_Goods Receipt (Akumulasi Nilai PO)",
+                    line=dict(color="#16a34a", width=3),
+                    marker=dict(size=8),
+                    connectgaps=False,
+                    text=[
+                        f"{pct:.1f}%" if pct is not None else ""
+                        for pct in real_pct_vals
+                    ],
+                    textposition="bottom center",
+                    customdata=list(
+                        zip(
+                            real_monthly.tolist(),
+                            [p if p is not None else 0.0 for p in real_pct_vals],
+                            [
+                                p if p is not None else 0.0
+                                for p in real_pct_adj_vals
+                            ],
+                        )
+                    ),
+                    hovertemplate=(
+                        "<b>Realisasi V_Goods Receipt</b><br>"
+                        "Bulan: %{x}<br>"
+                        "Nilai PO Bulan Ini: <b>USD %{customdata[0]:,.2f}</b><br>"
+                        "Akumulasi Nilai PO: <b>USD %{y:,.2f}</b><br>"
+                        "% Realisasi Nilai PO vs Total PR Original: <b>%{customdata[1]:.2f}%</b><br>"
+                        "% Realisasi Nilai PO vs Total PR Penyesuaian: <b>%{customdata[2]:.2f}%</b>"
+                        "<extra></extra>"
+                    ),
+                )
+            )
+
+            fig_gr.update_layout(
+                xaxis_title=" ",
+                yaxis_title="Akumulasi Nilai (USD)",
+                yaxis=dict(
+                    tickprefix="USD ",
+                    tickformat=",.0f",
+                    showgrid=True,
+                    gridcolor="#e2e8f0",
+                ),
+                xaxis=dict(showgrid=True, gridcolor="#e2e8f0"),
+                plot_bgcolor="white",
+                hovermode="x unified",
+                legend=dict(
+                    orientation="h",
+                    yanchor="bottom",
+                    y=1.02,
+                    xanchor="right",
+                    x=1,
+                ),
+                margin=dict(t=80, b=50),
+            )
+            st.plotly_chart(
+                fig_gr, use_container_width=True, key="chart_akumulasi_gr"
+            )
+
+            if has_fac:
+              fac_info_lines = [
+                  "**Aktivasi FAC (Fail And Continue) terhadap Penyesuaian PR**",
+                  f"• Sign FAC aktif: **{', '.join(sorted(fac_code_set))}**",
+                  (
+                      "• PR tidak memenuhi representasi periode GR:"
+                      f" **{', '.join(sorted(fac_pr_set)) or '-'}**"
+                  ),
+              ]
+              if not df_adj_matched.empty:
+                for _, r_adj in df_adj_matched.drop_duplicates(
+                    subset=["Nomor PR"], keep="first"
+                ).iterrows():
+                  ket_hdr = (
+                      f" ({r_adj['Header_PR']})" if r_adj["Header_PR"] else ""
+                  )
+                  fac_info_lines.append(
+                      f"• PR Penyesuaian pengganti [{r_adj['Sign_FAC']}]:"
+                      f" Nomor PR **{r_adj['Nomor PR']}**{ket_hdr} — Nilai PR:"
+                      f" **{r_adj['Nilai_PR_USD']}**"
+                  )
+              st.warning("  \n".join(fac_info_lines))
+
+            def _build_monthly_list(
+                header_title, df_items, row_formatter, empty_msg=None
+            ):
+              lines = [header_title]
+              has_any = False
+              for p, lbl_bln in zip(period_range, bulan_labels):
+                sub = df_items[df_items["Bulan_Period"] == p]
+                if not sub.empty:
+                  has_any = True
+                  lines.extend(["", f"**{lbl_bln}**"])
+                  for idx_item, (_, r_item) in enumerate(
+                      sub.iterrows(), start=1
+                  ):
+                    lines.append(row_formatter(idx_item, r_item))
+              if not has_any and empty_msg:
+                lines.extend(["", empty_msg])
+              return "  \n".join(lines)
+
+            st.info(
+                _build_monthly_list(
+                    "**Daftar Plan Goods Receipt**",
+                    df_gr_plan_valid,
+                    lambda idx, r: (
+                        f"{idx}. Nomor PR {r['Nomor PR']} pengadaan"
+                        f" {r['Header_PR'] or '(Judul tidak tersedia)'}"
+                        + (
+                            f" [Sign: {r['Sign_FAC']} - Tidak Dilanjutkan]"
+                            if r["Sign_FAC"]
+                            else ""
+                        )
+                    ),
+                )
+            )
+
+            st.success(
+                _build_monthly_list(
+                    "**Realisasi Goods Receipt per hari ini tanggal"
+                    f" {hari_ini.strftime('%d %B %Y')}**",
+                    df_gr_real_valid,
+                    lambda idx, r: (
+                        f"{idx}. Nomor PO {r['Nomor_PO_Terbit'] or '-'} atas Nomor PR"
+                        f" {r['Nomor PR']} pengadaan"
+                        f" {r['Header_PR'] or '(Judul tidak tersedia)'}"
+                    ),
+                    empty_msg="Belum ada Nomor PO yang terealisasi Goods Receipt.",
+                )
+            )
+
+      # =======================================================================
+      # TAB 4: ANALISA PROSES (MARKER MERAH & RATA-RATA DELAY PER TAHAPAN)
+      # =======================================================================
+      with tab_analisis:
+        st.title("Analisa Delay yang Ditunjukkan Marker Merah pada Gantt Chart")
+
+        df_markers_all = df_combined_view[
+            df_combined_view["Status_Posisi_Bar"].isin(["hijau", "merah"])
+        ]
+
+        if df_markers_all.empty:
+          st.info(
+              "Belum ada data Realisasi (marker hijau/merah) untuk dihitung."
+          )
+        else:
+          total_m = len(df_markers_all)
+          jml_m_merah = int(
+              (df_markers_all["Status_Posisi_Bar"] == "merah").sum()
+          )
+          jml_m_hijau = total_m - jml_m_merah
+          pct_m_merah = (jml_m_merah / total_m) * 100.0 if total_m > 0 else 0.0
+
+          c1, c2, c3 = st.columns(3, border=True)
+          c1.metric("Jumlah Marker Merah", f"{jml_m_merah} titik")
+          c2.metric("Persentase Marker Merah", f"{pct_m_merah:.2f}%")
+          c3.metric(
+              "Total Marker", f"{total_m} titik (Hijau: {jml_m_hijau} titik)"
+          )
+
+          df_red_only = df_markers_all[
+              df_markers_all["Status_Posisi_Bar"] == "merah"
+          ].copy()
+          if df_red_only.empty:
+            st.success(
+                "Tidak ada marker warna merah (tidak ada keterlambatan"
+                " yang melewati akhir bar Plan)."
+            )
+          else:
+            df_red_only["Delay_Hari"] = (
+                df_red_only["Realisasi_Tgl"] - df_red_only["Selesai"]
+            ).dt.days
+
+            pr_list_per_stage = (
+                df_red_only.groupby("Deskripsi")["Nomor PR"]
+                .apply(
+                    lambda s: ", ".join(
+                        dict.fromkeys(x for x in s if x != "")
+                    )
+                )
+                .rename("Daftar_PR")
+            )
+
+            delay_summary = (
+                df_red_only.groupby("Deskripsi", as_index=False)["Delay_Hari"]
+                .agg(
+                    Jumlah_Marker_Merah="count",
+                    Rata2_Delay_Hari="mean",
+                    Median_Delay_Hari="median",
+                    Max_Delay_Hari="max",
+                )
+                .merge(pr_list_per_stage, on="Deskripsi", how="left")
+                .sort_values(
+                    by=["Rata2_Delay_Hari", "Jumlah_Marker_Merah"],
+                    ascending=[False, False],
+                )
+                .reset_index(drop=True)
+            )
+            delay_summary["Urutan"] = range(1, len(delay_summary) + 1)
+            delay_summary["Daftar_PR"] = delay_summary["Daftar_PR"].fillna("-")
+
+            df_delay_plot = delay_summary.iloc[::-1]
+            fig_delay = px.bar(
+                df_delay_plot,
+                x="Rata2_Delay_Hari",
+                y="Deskripsi",
+                orientation="h",
+                text=df_delay_plot["Rata2_Delay_Hari"].map(
+                    lambda d: f"{d:.1f} hari"
+                ),
+                labels={
+                    "Rata2_Delay_Hari": "Rata-Rata Delay (Hari)",
+                    "Deskripsi": "Tahapan Pekerjaan",
+                },
+                title="Rata-Rata Delay Pada Setiap Tahapan",
+            )
+            max_delay_val = max(
+                float(df_delay_plot["Rata2_Delay_Hari"].max()), 1.0
+            )
+            fig_delay.update_traces(
+                marker_color="#dc2626",
+                textposition="outside",
+                customdata=df_delay_plot[[
+                    "Jumlah_Marker_Merah",
+                    "Median_Delay_Hari",
+                    "Max_Delay_Hari",
+                    "Daftar_PR",
+                ]].to_numpy(),
+                hovertemplate=(
+                    "<b>%{y}</b><br>"
+                    "Jumlah Marker Merah: <b>%{customdata[0]}</b><br>"
+                    "Nomor PR: <b>%{customdata[3]}</b><extra></extra>"
+                ),
+            )
+            fig_delay.update_layout(
+                autosize=True,
+                plot_bgcolor="white",
+                xaxis=dict(
+                    showgrid=True,
+                    gridcolor="#e2e8f0",
+                    range=[0, max_delay_val * 1.18],
+                ),
+                margin=dict(l=40, r=80, t=60, b=40),
+            )
+            st.plotly_chart(
+                fig_delay, use_container_width=True, key="chart_delay_merah"
+            )
+
+            delay_tbl = pd.DataFrame({
+                "Urutan": delay_summary["Urutan"],
+                "Tahapan Pekerjaan": delay_summary["Deskripsi"],
+                "Jml Marker Merah": delay_summary["Jumlah_Marker_Merah"],
+                "Rata-Rata Delay (Hari)": delay_summary["Rata2_Delay_Hari"].map(
+                    lambda x: f"{x:.2f}"
+                ),
+                "Median Delay (Hari)": delay_summary["Median_Delay_Hari"].map(
+                    lambda x: f"{x:.1f}"
+                ),
+                "Maks Delay (Hari)": delay_summary["Max_Delay_Hari"].map(
+                    lambda x: f"{int(x)}"
+                ),
+            })
+            st.dataframe(
+                delay_tbl,
+                use_container_width=True,
+                hide_index=True,
+                key="tabel_delay_merah",
+            )
+
+      # =======================================================================
+      # TAB 5: TABEL PRIORITAS DAN JADWAL
+      # =======================================================================
+      with tab_tabel:
+        st.title("Tabel Prioritas Pengadaan Berdasarkan Nilai PR")
+        if not df_prio_tbl.empty:
+          st.dataframe(
+              df_prio_tbl,
+              use_container_width=True,
+              hide_index=True,
+              key="tabel_prioritas_bawah_delay",
+          )
+        else:
+          st.info("Data Nilai PR belum tersedia untuk tabel prioritas.")
+
+        st.divider()
+
+        st.markdown("Detail Jadwal Tahapan untuk PR")
+        df_display = df_filtered[[
+            "Nomor PR",
+            "Deskripsi",
+            "Hari",
+            "Plan",
+            "Selesai",
+            "Realisasi_Tgl",
+            "Posisi_Realisasi",
+            "Durasi_Hover_Text",
+            "Milestone",
+        ]].reset_index(drop=True)
+        df_display.index = range(1, len(df_display) + 1)
+
+        for col_tgl in ("Plan", "Selesai", "Realisasi_Tgl"):
+          df_display[col_tgl] = (
+              pd.to_datetime(df_display[col_tgl], errors="coerce")
+              .dt.strftime("%d %b %Y")
+              .fillna("-")
+          )
+
+        st.dataframe(
+            df_display, use_container_width=True, key="tabel_detail_pr"
+        )
+
+      # =======================================================================
+      # TAB 6: RISK MATRIKS & REKOMENDASI KEPUTUSAN
+      # =======================================================================
+      with tab_risk_matriks:
+        st.title("Risk Matriks Eksposur Nilai PR & Rekomendasi Keputusan")
+
+        if df_risk_matrix.empty:
+          st.info("Data PR & Jadwal belum tersedia untuk menyusun Risk Matriks.")
+        else:
+          total_pr_rm = float(df_risk_matrix["Nilai_PR_Num"].sum())
+          if total_pr_rm > 0:
+            w_avg_kesiapan = float(
+                (
+                    df_risk_matrix["Pct_Kesiapan_Proses"]
+                    * df_risk_matrix["Nilai_PR_Num"]
+                ).sum()
+                / total_pr_rm
+            )
+          else:
+            w_avg_kesiapan = float(df_risk_matrix["Pct_Kesiapan_Proses"].mean())
+
+          high_df = df_risk_matrix[df_risk_matrix["Zona"] == "High (Merah)"]
+          k1, k2, k3 = st.columns(3, border=True)
+          k1.metric(
+              "Eksposur Risiko Tinggi (Merah)",
+              f"USD {high_df['Nilai_PR_Num'].sum():,.0f}",
+              f"{len(high_df)} PR",
+          )
+          k2.metric(
+              "Prosentase **Jumlah Item PR** Siap Proses",
+              f"{df_risk_matrix['Pct_Kesiapan_Proses'].mean():.1f}%",
+          )
+          k3.metric(
+              "Prosentase **Nilai PR (USD)** Siap Proses",
+              f"{w_avg_kesiapan:.1f}%",
+          )
+
+          y_levels, x_levels = [1, 2, 3, 4, 5], [1, 2, 3, 4, 5]
+          piv_val = (
+              df_risk_matrix.pivot_table(
+                  index="Likelihood",
+                  columns="Impact",
+                  values="Nilai_PR_Num",
+                  aggfunc="sum",
+                  fill_value=0.0,
+              )
+              .reindex(index=y_levels, columns=x_levels, fill_value=0.0)
+          )
+          piv_cnt = (
+              df_risk_matrix.pivot_table(
+                  index="Likelihood",
+                  columns="Impact",
+                  values="Nomor PR",
+                  aggfunc="count",
+                  fill_value=0,
+              )
+              .reindex(index=y_levels, columns=x_levels, fill_value=0)
+          )
+          piv_pr = (
+              df_risk_matrix.assign(
+                  _pr_clean=df_risk_matrix["Nomor PR"].astype(str).str.strip()
+              )
+              .groupby(["Likelihood", "Impact"])["_pr_clean"]
+              .apply(lambda s: ", ".join(dict.fromkeys(x for x in s if x)))
+              .unstack(fill_value="-")
+              .reindex(index=y_levels, columns=x_levels, fill_value="-")
+          )
+
+          custom_hover_data = [
+              [piv_pr.loc[l, i] for i in x_levels] for l in y_levels
+          ]
+
+          fig_rm = go.Figure(
+              data=go.Heatmap(
+                  z=[[l * i for i in x_levels] for l in y_levels],
+                  x=[
+                      "Impact 1<br>(≤ $200k)",
+                      "Impact 2<br>($200k–$400k)",
+                      "Impact 3<br>($400k–$800k)",
+                      "Impact 4<br>($800k–$1M)",
+                      "Impact 5<br>(> $1M)",
+                  ],
+                  y=[f"Likelihood {l}" for l in y_levels],
+                  text=[
+                      [
+                          f"Skor {l*i}<br><b>USD {piv_val.loc[l, i]:,.0f}</b><br>({piv_cnt.loc[l, i]} PR)"
+                          if piv_cnt.loc[l, i] > 0
+                          else "Tidak ada PR"
+                          for i in x_levels
+                      ]
+                      for l in y_levels
+                  ],
+                  texttemplate="%{text}",
+                  textfont=dict(size=11, color="#0f172a"),
+                  customdata=custom_hover_data,
+                  colorscale=[
+                      [0.0, "#bbf7d0"],
+                      [0.27, "#bbf7d0"],
+                      [0.28, "#fef08a"],
+                      [0.56, "#fef08a"],
+                      [0.57, "#fecaca"],
+                      [1.0, "#ff3c3c"],
+                  ],
+                  zmin=1,
+                  zmax=25,
+                  showscale=False,
+                  xgap=3,
+                  ygap=3,
+                  hovertemplate=(
+                      "<b>Nomor PR:</b> %{customdata}<extra></extra>"
+                  ),
+              )
+          )
+          fig_rm.update_layout(
+              xaxis_title="Dampak Nilai PR (Impact 1–5)",
+              yaxis_title="Kemungkinan Gagal / Terlambat GR (Likelihood 1–5)",
+              plot_bgcolor="white",
+              height=450,
+              margin=dict(t=30, b=50),
+          )
+          st.plotly_chart(
+              fig_rm, use_container_width=True, key="chart_risk_matrix_tab6"
+          )
+
+          col_f1, col_f2 = st.columns([1, 2])
+          zona_opt = ["Semua", "High (Merah)", "Medium (Kuning)", "Low (Hijau)"]
+          zona_pilih = col_f1.selectbox(
+              "Filter Zona Risiko", zona_opt, index=0, key="rm_zona_filter"
+          )
+          filter_rm_sidebar = col_f2.checkbox(
+              "Tampilkan tabel rekomendasi hanya untuk Nomor PR yang dipilih di sidebar",
+              value=False,
+              key="cb_rm_sidebar",
+          )
+
+          df_rm_view = df_risk_matrix.copy()
+          if zona_pilih != "Semua":
+            df_rm_view = df_rm_view[df_rm_view["Zona"] == zona_pilih]
+          if filter_rm_sidebar:
+            df_rm_view = df_rm_view[df_rm_view["Nomor PR"].isin(selected_pr)]
+
+          st.subheader("Rekomendasi Tindakan & Prosentase Kesiapan Proses")
+          if df_rm_view.empty:
+            st.info("Tidak ada Nomor PR pada kombinasi filter yang dipilih.")
+          else:
+            df_rm_sorted = df_rm_view.sort_values(
+                ["Risk_Score", "Nilai_PR_Num"], ascending=[False, False]
+            ).reset_index(drop=True)
+
+            tbl_rm = pd.DataFrame({
+                "Nomor PR": df_rm_sorted["Nomor PR"],
+                "Header": df_rm_sorted["Header_PR"],
+                "Mata Anggaran": df_rm_sorted["Mata_Anggaran"],
+                "Nilai PR": df_rm_sorted["Nilai_PR_Num"].apply(_format_usd),
+                "Tahap Aktif": df_rm_sorted["tahap_aktif"],
+                "Status": df_rm_sorted["Status_PR"].replace("", "-"),
+                "Proses Tender": df_rm_sorted["Proses_Tender"].replace("", "-"),
+                "Impact": df_rm_sorted["Impact"],
+                "Likelihood": df_rm_sorted["Likelihood"],
+                "Skor Risiko": df_rm_sorted["Risk_Score"],
+                "Prosentase Kesiapan Proses": df_rm_sorted["Pct_Kesiapan_Proses"].map(
+                    lambda p: f"{p:.1f}%"
+                ),
+                "Zona Risiko": df_rm_sorted["Zona"],
+                "Rekomendasi Tindakan": df_rm_sorted["Rekomendasi"],
+            })
+            st.dataframe(
+                tbl_rm,
+                use_container_width=True,
+                hide_index=True,
+                key="tabel_risk_matrix_tab6",
+            )
+
+            with st.expander(
+                "Rincian Skor 10 Aturan per Nomor PR",
+                expanded=False,
+            ):
+              tbl_rincian = pd.DataFrame({
+                  "Nomor PR": df_rm_sorted["Nomor PR"],
+                  "1. No PR": df_rm_sorted["R1_NoPR"],
+                  "2. BOQ": df_rm_sorted["R2_BOQ"],
+                  "3. Plan DT & Hari": df_rm_sorted["R3_PlanDT_Hari"],
+                  "4. Memo DP3": df_rm_sorted["R4_MemoDP3"],
+                  "5. Header": df_rm_sorted["R5_Header"],
+                  "6. Status": df_rm_sorted["R6_Status"],
+                  "7. Progres Gantt": df_rm_sorted["R7_Progres_Gantt"],
+                  "8. Buyer": df_rm_sorted["R8_Buyer"],
+                  "9. Sign": df_rm_sorted["R9_Sign"],
+                  "10. No PO": df_rm_sorted["R10_NoPO"],
+                  "Total Skor (Maks 10)": df_rm_sorted["Skor_10_Aturan"],
+                  "Prosentase Kesiapan Proses (%)": df_rm_sorted["Pct_Kesiapan_Proses"],
+              })
+              st.dataframe(
+                  tbl_rincian,
+                  use_container_width=True,
+                  hide_index=True,
+                  key="tabel_rincian_10_aturan_tab6",
+              )
+
     else:
-      st.warning("Silakan pilih minimal satu Nomor PR di panel sebelah kiri.")
+      st.warning(
+          "Silakan pilih minimal satu Nomor PR di panel sebelah kiri untuk"
+          " memulai monitoring."
+      )
 
   except ValueError as ve:
     st.error(f"Validasi file gagal: {ve}")
-  except Exception:
-    st.error(
-        "Terjadi kesalahan saat memproses file jadwal. Pastikan format dan struktur sheet sesuai template."
-    )
+  except Exception as e:
+    st.error(f"Terjadi kesalahan saat memproses file jadwal: {e}")
 else:
   st.info(
-      "Silakan unggah file Excel jadwal pada panel **Data Source** di sebelah kiri untuk menampilkan Gantt Chart dan ringkasan PR."
+      "Silakan upload file Excel Jadwal pada panel sebelah kiri untuk memulai."
   )
+```[cite: 14, 15]
+
+Apakah ingin sekalian dipasangkan fitur *access log* (email wajib + kirim log ke Google Sheets) ke dalam script gabungan ini?
