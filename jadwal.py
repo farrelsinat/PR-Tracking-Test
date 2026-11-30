@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
+import requests
 import streamlit as st
 
 try:
@@ -28,6 +29,7 @@ MAX_EXCEL_SIZE_MB = 10
 MAX_EXCEL_SIZE_BYTES = MAX_EXCEL_SIZE_MB * 1024 * 1024
 MAX_EXCEL_SHEETS = 15
 MAX_EXCEL_ROWS = 10000
+RE_EMAIL_SIMPLE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 st.markdown(
     """
@@ -66,19 +68,76 @@ st.markdown(
 )
 
 # ===========================================================================
-# BLOK PENGECEKAN PIN DENGAN BATASAN 3x PERCOBAAN
+# HELPER LOGGING KE GOOGLE SHEET VIA APPS SCRIPT WEB APP
+# Urutan Kolom: WAKTU WIB | EMAIL USER | EVENT | STATUS | NAMA FILE |
+#               UKURAN | JUMLAH PR DIPILIH | DAFTAR PR | KETERANGAN
 # ===========================================================================
 for k_def, v_def in [
     ("pin_valid", False),
+    ("user_email", ""),
     ("login_at", 0.0),
     ("failed_pin_attempts", 0),
     ("pin_lock_until", 0.0),
     ("uploader_key", 0),
+    ("logged_dedup_keys", set()),
 ]:
   if k_def not in st.session_state:
     st.session_state[k_def] = v_def
 
 
+def _kirim_log_sheet(
+    event: str,
+    status: str = "OK",
+    email: str = "",
+    nama_file: str = "",
+    ukuran_kb: float | str = "",
+    jumlah_pr: int | str = "",
+    daftar_pr: str = "",
+    keterangan: str = "",
+    dedup_key: str | None = None,
+):
+  """Mengirim 1 baris log ke Google Sheet tanpa mengganggu jalannya aplikasi."""
+  webhook_url = str(st.secrets.get("LOG_WEBHOOK_URL", "")).strip()
+  webhook_token = str(st.secrets.get("LOG_WEBHOOK_TOKEN", "")).strip()
+  if not webhook_url or not webhook_token:
+    return
+
+  if dedup_key:
+    logged_set = st.session_state.get("logged_dedup_keys", set())
+    if dedup_key in logged_set:
+      return
+    logged_set.add(dedup_key)
+    st.session_state["logged_dedup_keys"] = logged_set
+
+  email_aktif = (email or st.session_state.get("user_email", "")).strip().lower()
+  ukuran_val = (
+      round(float(ukuran_kb), 2)
+      if isinstance(ukuran_kb, (int, float))
+      else ukuran_kb
+  )
+
+  payload = {
+      "token": webhook_token,
+      "waktu_wib": datetime.now(TZ_WIB).strftime("%Y-%m-%d %H:%M:%S WIB"),
+      "email": email_aktif,
+      "event": event,
+      "status": status,
+      "nama_file": nama_file,
+      "ukuran_kb": ukuran_val,
+      "jumlah_pr": jumlah_pr,
+      "daftar_pr": daftar_pr,
+      "keterangan": keterangan,
+  }
+
+  try:
+    requests.post(webhook_url, json=payload, timeout=5)
+  except Exception:
+    pass
+
+
+# ===========================================================================
+# BLOK PENGECEKAN EMAIL & PIN DENGAN BATASAN 3x PERCOBAAN
+# ===========================================================================
 def _clear_uploaded_data():
   """Menghapus file unggahan & filter PR dari state sesi aktif."""
   st.session_state.uploader_key += 1
@@ -88,9 +147,16 @@ def _clear_uploaded_data():
 
 def _logout_session():
   """Mengunci ulang sesi dan membersihkan data unggahan dari memori sesi."""
+  _kirim_log_sheet(
+      event="LOGOUT",
+      status="OK",
+      keterangan="User melakukan logout manual",
+  )
   _clear_uploaded_data()
   st.session_state.pin_valid = False
+  st.session_state.user_email = ""
   st.session_state.login_at = 0.0
+  st.session_state.logged_dedup_keys = set()
 
 
 now_ts = time.time()
@@ -110,31 +176,66 @@ if not st.session_state.pin_valid:
         st.stop()
 
       st.caption(
-          f"Masukkan PIN untuk membuka aplikasi Tracking Jadwal PR "
+          f"Masukkan Email dan PIN untuk membuka aplikasi Tracking Jadwal PR "
           f"(maksimal {MAX_PIN_ATTEMPTS}x percobaan)."
+      )
+      input_email = st.text_input(
+          "Email Perusahaan / User",
+          value=st.session_state.user_email,
+          placeholder="nama@pertamina.com",
       )
       input_pin = st.text_input(
           "PIN Akses", type="password", placeholder="Masukkan PIN..."
       )
       if st.button("Masuk", type="primary", use_container_width=True):
+        email_bersih = input_email.strip().lower()
         benar_pin = str(st.secrets.get("APP_PIN", ""))
-        if not benar_pin:
+
+        if not email_bersih or not RE_EMAIL_SIMPLE.match(email_bersih):
+          st.error("Masukkan alamat email yang valid sebelum masuk.")
+        elif not benar_pin:
           st.error("Konfigurasi PIN aplikasi belum diatur di server.")
         elif input_pin and hmac.compare_digest(input_pin, benar_pin):
           st.session_state.pin_valid = True
+          st.session_state.user_email = email_bersih
           st.session_state.login_at = time.time()
           st.session_state.failed_pin_attempts = 0
           st.session_state.pin_lock_until = 0.0
+          st.session_state.logged_dedup_keys = set()
+
+          _kirim_log_sheet(
+              event="LOGIN_PIN",
+              status="BERHASIL",
+              email=email_bersih,
+              keterangan="Verifikasi email & PIN berhasil",
+          )
           st.rerun()
         else:
           st.session_state.failed_pin_attempts += 1
           if st.session_state.failed_pin_attempts >= MAX_PIN_ATTEMPTS:
             st.session_state.pin_lock_until = time.time() + LOCKOUT_SECONDS
             st.session_state.failed_pin_attempts = 0
+            _kirim_log_sheet(
+                event="LOGIN_PIN",
+                status="LOCKOUT",
+                email=email_bersih,
+                keterangan=(
+                    f"Gagal {MAX_PIN_ATTEMPTS}x berturut-turut, terkunci"
+                    f" {LOCKOUT_SECONDS} detik"
+                ),
+            )
             st.rerun()
           else:
             sisa_percobaan = (
                 MAX_PIN_ATTEMPTS - st.session_state.failed_pin_attempts
+            )
+            _kirim_log_sheet(
+                event="LOGIN_PIN",
+                status="GAGAL",
+                email=email_bersih,
+                keterangan=(
+                    f"PIN salah (percobaan ke-{st.session_state.failed_pin_attempts})"
+                ),
             )
             st.error(
                 f"PIN salah. Sisa kesempatan percobaan: **{sisa_percobaan} kali**."
@@ -1226,6 +1327,8 @@ def load_schedule_data(uploaded_file, ref_date_str: str):
 with st.sidebar:
   st.header("📂 Data Source")
   st.caption("Asset Management")
+  if st.session_state.user_email:
+    st.caption(f"👤 User: **{st.session_state.user_email}**")
 
   uploaded_file = st.file_uploader(
       f"Upload File Excel - Jadwal (Maks. {MAX_EXCEL_SIZE_MB} MB)",
@@ -1234,6 +1337,13 @@ with st.sidebar:
   )
   if uploaded_file is not None:
     if st.button("🧹 Bersihkan Data Unggahan", use_container_width=True):
+      _kirim_log_sheet(
+          event="CLEAR_UPLOAD",
+          status="OK",
+          nama_file=uploaded_file.name,
+          ukuran_kb=uploaded_file.size / 1024,
+          keterangan="Data unggahan dibersihkan oleh user",
+      )
       _clear_uploaded_data()
       st.rerun()
 
@@ -1260,6 +1370,18 @@ if uploaded_file is not None:
     ) = load_schedule_data(uploaded_file, hari_ini.strftime("%Y-%m-%d"))
 
     daftar_pr = sorted(df_combined_view["Nomor PR"].unique())
+    _kirim_log_sheet(
+        event="UPLOAD_EXCEL",
+        status="BERHASIL",
+        nama_file=uploaded_file.name,
+        ukuran_kb=uploaded_file.size / 1024,
+        jumlah_pr=len(daftar_pr),
+        keterangan=f"Berhasil memuat {len(daftar_pr)} Nomor PR",
+        dedup_key=(
+            f"upload:{st.session_state.uploader_key}:{uploaded_file.name}:{uploaded_file.size}"
+        ),
+    )
+
     selected_pr = st.sidebar.multiselect(
         "Pilih Nomor PR:",
         options=daftar_pr,
@@ -1268,6 +1390,22 @@ if uploaded_file is not None:
     )
 
     if selected_pr:
+      pr_joined = ", ".join(selected_pr[:15])
+      if len(selected_pr) > 15:
+        pr_joined += f" (+{len(selected_pr) - 15} PR lainnya)"
+      _kirim_log_sheet(
+          event="FILTER_PR",
+          status="OK",
+          nama_file=uploaded_file.name,
+          ukuran_kb=uploaded_file.size / 1024,
+          jumlah_pr=len(selected_pr),
+          daftar_pr=pr_joined,
+          keterangan="Memilih filter Nomor PR",
+          dedup_key=(
+              f"filter:{st.session_state.uploader_key}:{uploaded_file.name}:{','.join(selected_pr)}"
+          ),
+      )
+
       df_filtered = df_combined_view[
           df_combined_view["Nomor PR"].isin(selected_pr)
       ].copy()
@@ -2527,8 +2665,28 @@ if uploaded_file is not None:
       )
 
   except ValueError as ve:
+    _kirim_log_sheet(
+        event="UPLOAD_EXCEL",
+        status="GAGAL_VALIDASI",
+        nama_file=uploaded_file.name,
+        ukuran_kb=uploaded_file.size / 1024,
+        keterangan=str(ve),
+        dedup_key=(
+            f"err_val:{st.session_state.uploader_key}:{uploaded_file.name}:{ve}"
+        ),
+    )
     st.error(f"Validasi file gagal: {ve}")
   except Exception as e:
+    _kirim_log_sheet(
+        event="UPLOAD_EXCEL",
+        status="ERROR",
+        nama_file=uploaded_file.name,
+        ukuran_kb=uploaded_file.size / 1024,
+        keterangan=str(e),
+        dedup_key=(
+            f"err_exc:{st.session_state.uploader_key}:{uploaded_file.name}:{e}"
+        ),
+    )
     st.error(f"Terjadi kesalahan saat memproses file jadwal: {e}")
 else:
   st.info(
