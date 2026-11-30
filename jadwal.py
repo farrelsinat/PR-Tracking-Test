@@ -182,7 +182,7 @@ if not st.session_state.pin_valid:
         st.stop()
 
       st.caption(
-          f"Masukkan Username dan PIN untuk membuka aplikasi Tracking Jadwal PR "
+          f"Masukkan Nama dan PIN untuk membuka aplikasi Tracking Jadwal PR "
           f"(maksimal {MAX_PIN_ATTEMPTS}x percobaan)."
       )
       input_username = st.text_input(
