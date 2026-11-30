@@ -2549,6 +2549,3 @@ else:
   st.info(
       "Silakan upload file Excel Jadwal pada panel sebelah kiri untuk memulai."
   )
-```[cite: 14, 15]
-
-Apakah ingin sekalian dipasangkan fitur *access log* (email wajib + kirim log ke Google Sheets) ke dalam script gabungan ini?
