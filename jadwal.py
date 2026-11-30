@@ -29,7 +29,7 @@ MAX_EXCEL_SIZE_MB = 10
 MAX_EXCEL_SIZE_BYTES = MAX_EXCEL_SIZE_MB * 1024 * 1024
 MAX_EXCEL_SHEETS = 15
 MAX_EXCEL_ROWS = 10000
-RE_EMAIL_SIMPLE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+RE_USERNAME_VALID = re.compile(r"^[A-Za-z0-9._-]{2,60}$")
 
 st.markdown(
     """
@@ -74,7 +74,7 @@ st.markdown(
 # ===========================================================================
 for k_def, v_def in [
     ("pin_valid", False),
-    ("user_email", ""),
+    ("user_name", ""),
     ("login_at", 0.0),
     ("failed_pin_attempts", 0),
     ("pin_lock_until", 0.0),
@@ -85,10 +85,16 @@ for k_def, v_def in [
     st.session_state[k_def] = v_def
 
 
+def _normalize_username(raw_val: str) -> str:
+  cleaned = re.sub(r"\s+", ".", (raw_val or "").strip().lower())
+  cleaned = re.sub(r"\.{2,}", ".", cleaned).strip(".")
+  return cleaned
+
+
 def _kirim_log_sheet(
     event: str,
     status: str = "OK",
-    email: str = "",
+    username: str = "",
     nama_file: str = "",
     ukuran_kb: float | str = "",
     jumlah_pr: int | str = "",
@@ -109,7 +115,7 @@ def _kirim_log_sheet(
     logged_set.add(dedup_key)
     st.session_state["logged_dedup_keys"] = logged_set
 
-  email_aktif = (email or st.session_state.get("user_email", "")).strip().lower()
+  user_aktif = (username or st.session_state.get("user_name", "")).strip().lower()
   ukuran_val = (
       round(float(ukuran_kb), 2)
       if isinstance(ukuran_kb, (int, float))
@@ -119,7 +125,7 @@ def _kirim_log_sheet(
   payload = {
       "token": webhook_token,
       "waktu_wib": datetime.now(TZ_WIB).strftime("%Y-%m-%d %H:%M:%S WIB"),
-      "email": email_aktif,
+      "email": user_aktif,
       "event": event,
       "status": status,
       "nama_file": nama_file,
@@ -136,7 +142,7 @@ def _kirim_log_sheet(
 
 
 # ===========================================================================
-# BLOK PENGECEKAN EMAIL & PIN DENGAN BATASAN 3x PERCOBAAN
+# BLOK PENGECEKAN USERNAME & PIN DENGAN BATASAN 3x PERCOBAAN
 # ===========================================================================
 def _clear_uploaded_data():
   """Menghapus file unggahan & filter PR dari state sesi aktif."""
@@ -154,7 +160,7 @@ def _logout_session():
   )
   _clear_uploaded_data()
   st.session_state.pin_valid = False
-  st.session_state.user_email = ""
+  st.session_state.user_name = ""
   st.session_state.login_at = 0.0
   st.session_state.logged_dedup_keys = set()
 
@@ -176,28 +182,31 @@ if not st.session_state.pin_valid:
         st.stop()
 
       st.caption(
-          f"Masukkan Email dan PIN untuk membuka aplikasi Tracking Jadwal PR "
+          f"Masukkan Username dan PIN untuk membuka aplikasi Tracking Jadwal PR "
           f"(maksimal {MAX_PIN_ATTEMPTS}x percobaan)."
       )
-      input_email = st.text_input(
-          "Email Perusahaan / User",
-          value=st.session_state.user_email,
-          placeholder="Email",
+      input_username = st.text_input(
+          "Username / Nama",
+          value=st.session_state.user_name,
+          placeholder="contoh: jono.abadi atau sinta_gisel",
       )
       input_pin = st.text_input(
           "PIN Akses", type="password", placeholder="Masukkan PIN..."
       )
       if st.button("Masuk", type="primary", use_container_width=True):
-        email_bersih = input_email.strip().lower()
+        username_bersih = _normalize_username(input_username)
         benar_pin = str(st.secrets.get("APP_PIN", ""))
 
-        if not email_bersih or not RE_EMAIL_SIMPLE.match(email_bersih):
-          st.error("Masukkan alamat email yang valid sebelum masuk.")
+        if not username_bersih or not RE_USERNAME_VALID.match(username_bersih):
+          st.error(
+              "Masukkan Username / Nama yang valid (minimal 2 karakter; huruf,"
+              " angka, titik, underscore, atau tanda hubung)."
+          )
         elif not benar_pin:
           st.error("Konfigurasi PIN aplikasi belum diatur di server.")
         elif input_pin and hmac.compare_digest(input_pin, benar_pin):
           st.session_state.pin_valid = True
-          st.session_state.user_email = email_bersih
+          st.session_state.user_name = username_bersih
           st.session_state.login_at = time.time()
           st.session_state.failed_pin_attempts = 0
           st.session_state.pin_lock_until = 0.0
@@ -206,8 +215,8 @@ if not st.session_state.pin_valid:
           _kirim_log_sheet(
               event="LOGIN_PIN",
               status="BERHASIL",
-              email=email_bersih,
-              keterangan="Verifikasi email & PIN berhasil",
+              username=username_bersih,
+              keterangan="Verifikasi username & PIN berhasil",
           )
           st.rerun()
         else:
@@ -218,7 +227,7 @@ if not st.session_state.pin_valid:
             _kirim_log_sheet(
                 event="LOGIN_PIN",
                 status="LOCKOUT",
-                email=email_bersih,
+                username=username_bersih,
                 keterangan=(
                     f"Gagal {MAX_PIN_ATTEMPTS}x berturut-turut, terkunci"
                     f" {LOCKOUT_SECONDS} detik"
@@ -232,7 +241,7 @@ if not st.session_state.pin_valid:
             _kirim_log_sheet(
                 event="LOGIN_PIN",
                 status="GAGAL",
-                email=email_bersih,
+                username=username_bersih,
                 keterangan=(
                     f"PIN salah (percobaan ke-{st.session_state.failed_pin_attempts})"
                 ),
@@ -1327,8 +1336,8 @@ def load_schedule_data(uploaded_file, ref_date_str: str):
 with st.sidebar:
   st.header("📂 Data Source")
   st.caption("Asset Management")
-  if st.session_state.user_email:
-    st.caption(f"👤 User: **{st.session_state.user_email}**")
+  if st.session_state.user_name:
+    st.caption(f"👤 User: **{st.session_state.user_name}**")
 
   uploaded_file = st.file_uploader(
       f"Upload File Excel - Jadwal (Maks. {MAX_EXCEL_SIZE_MB} MB)",
