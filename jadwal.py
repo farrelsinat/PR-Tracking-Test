@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 import hmac
 import re
@@ -165,16 +166,16 @@ def _logout_session():
   st.session_state.logged_dedup_keys = set()
 
 def _get_allowed_user_pins() -> dict[str, str]:
-  """Mengambil mapping {nama_ternormalisasi: pin} dari st.secrets['user_pins']."""
-  raw_map = st.secrets.get("user_pins", {})
-  allowed: dict[str, str] = {}
-  if isinstance(raw_map, dict):
-    for raw_user, raw_pin in raw_map.items():
-      norm_user = _normalize_username(str(raw_user))
-      pin_str = str(raw_pin) if raw_pin is not None else ""
-      if norm_user and pin_str:
-        allowed[norm_user] = pin_str
-  return allowed
+     """Mengambil mapping {nama_ternormalisasi: pin} dari st.secrets['user_pins']."""
+     raw_map = st.secrets.get("user_pins", {})
+     allowed: dict[str, str] = {}
+     if isinstance(raw_map, Mapping):
+       for raw_user, raw_pin in raw_map.items():
+         norm_user = _normalize_username(str(raw_user))
+         pin_str = str(raw_pin) if raw_pin is not None else ""
+         if norm_user and pin_str:
+           allowed[norm_user] = pin_str
+     return allowed
 
 
 def _verify_user_pin(
