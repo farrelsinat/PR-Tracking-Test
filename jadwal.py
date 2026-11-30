@@ -188,10 +188,10 @@ if not st.session_state.pin_valid:
       input_username = st.text_input(
           "Username / Nama",
           value=st.session_state.user_name,
-          placeholder="contoh: jono.abadi atau sinta_gisel",
+          placeholder="Username..",
       )
       input_pin = st.text_input(
-          "PIN Akses", type="password", placeholder="Masukkan PIN..."
+          "PIN Akses", type="password", placeholder="PIN.."
       )
       if st.button("Masuk", type="primary", use_container_width=True):
         username_bersih = _normalize_username(input_username)
