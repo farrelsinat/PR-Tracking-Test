@@ -29,7 +29,7 @@ MAX_EXCEL_SIZE_MB = 10
 MAX_EXCEL_SIZE_BYTES = MAX_EXCEL_SIZE_MB * 1024 * 1024
 MAX_EXCEL_SHEETS = 15
 MAX_EXCEL_ROWS = 10000
-RE_USERNAME_VALID = re.compile(r"^[A-Za-z0-9._-]{2,60}$")
+RE_USERNAME_VALID = re.compile(r"^[A-Za-z0-9 ._-]{2,60}$")
 
 st.markdown(
     """
@@ -86,8 +86,8 @@ for k_def, v_def in [
 
 
 def _normalize_username(raw_val: str) -> str:
-  cleaned = re.sub(r"\s+", ".", (raw_val or "").strip().lower())
-  cleaned = re.sub(r"\.{2,}", ".", cleaned).strip(".")
+  cleaned = re.sub(r"\s+", " ", (raw_val or "").strip().lower())
+  cleaned = re.sub(r"\.{2,}", ".", cleaned).strip(" .")
   return cleaned
 
 
@@ -186,9 +186,9 @@ if not st.session_state.pin_valid:
           f"(maksimal {MAX_PIN_ATTEMPTS}x percobaan)."
       )
       input_username = st.text_input(
-          "Username / Nama",
+          "Nama",
           value=st.session_state.user_name,
-          placeholder="Username..",
+          placeholder="contoh: Budi Santoso",
       )
       input_pin = st.text_input(
           "PIN Akses", type="password", placeholder="PIN.."
@@ -199,8 +199,8 @@ if not st.session_state.pin_valid:
 
         if not username_bersih or not RE_USERNAME_VALID.match(username_bersih):
           st.error(
-              "Masukkan Username / Nama yang valid (minimal 2 karakter; huruf,"
-              " angka, titik, underscore, atau tanda hubung)."
+              "Masukkan Nama yang valid (minimal 2 karakter; huruf, angka,"
+              " spasi, titik, underscore, atau tanda hubung)."
           )
         elif not benar_pin:
           st.error("Konfigurasi PIN aplikasi belum diatur di server.")
