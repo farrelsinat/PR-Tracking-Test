@@ -182,7 +182,7 @@ if not st.session_state.pin_valid:
       input_email = st.text_input(
           "Email Perusahaan / User",
           value=st.session_state.user_email,
-          placeholder="nama@pertamina.com",
+          placeholder="Email",
       )
       input_pin = st.text_input(
           "PIN Akses", type="password", placeholder="Masukkan PIN..."
