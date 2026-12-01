@@ -26,6 +26,7 @@ st.set_page_config(
 # --- KONFIGURASI KEAMANAN & VALIDASI ---
 MAX_PIN_ATTEMPTS = 3
 LOCKOUT_SECONDS = 60
+SESSION_TIMEOUT_SECONDS = 3600  # 1 jam
 MAX_EXCEL_SIZE_MB = 10
 MAX_EXCEL_SIZE_BYTES = MAX_EXCEL_SIZE_MB * 1024 * 1024
 MAX_EXCEL_SHEETS = 15
@@ -189,13 +190,47 @@ def _verify_user_pin(
       input_pin.encode("utf-8"), expected_pin.encode("utf-8")
   )
 
+def _is_session_expired(current_ts: float) -> bool:
+  """Mengembalikan True jika sesi aktif sudah melewati batas waktu 1 jam."""
+  if not st.session_state.get("pin_valid", False):
+    return False
+  login_at = float(st.session_state.get("login_at", 0.0) or 0.0)
+  if login_at <= 0.0:
+    return False
+  return (current_ts - login_at) >= SESSION_TIMEOUT_SECONDS
+
 now_ts = time.time()
+
+if "session_expired_notice" not in st.session_state:
+  st.session_state.session_expired_notice = False
+
+if _is_session_expired(now_ts):
+  expired_user = st.session_state.user_name
+  _kirim_log_sheet(
+      event="SESSION_EXPIRED",
+      status="EXPIRED",
+      username=expired_user,
+      keterangan="Sesi berakhir otomatis setelah 1 jam",
+  )
+  _clear_uploaded_data()
+  st.session_state.pin_valid = False
+  st.session_state.user_name = ""
+  st.session_state.login_at = 0.0
+  st.session_state.logged_dedup_keys = set()
+  st.session_state.session_expired_notice = True
+  st.rerun()
 
 if not st.session_state.pin_valid:
   _, col_mid, _ = st.columns([1, 1.3, 1])
   with col_mid:
     with st.container(border=True):
       st.subheader("🔒 Verifikasi Akses")
+
+      if st.session_state.get("session_expired_notice", False):
+        st.info(
+            "Sesi Anda telah berakhir setelah 1 jam. Silakan login kembali."
+        )
+        st.session_state.session_expired_notice = False
 
       if now_ts < st.session_state.pin_lock_until:
         sisa_detik = max(1, int(st.session_state.pin_lock_until - now_ts))
@@ -238,6 +273,7 @@ if not st.session_state.pin_valid:
           st.session_state.failed_pin_attempts = 0
           st.session_state.pin_lock_until = 0.0
           st.session_state.logged_dedup_keys = set()
+          st.session_state.session_expired_notice = False
 
           _kirim_log_sheet(
               event="LOGIN_PIN",
@@ -1375,6 +1411,15 @@ with st.sidebar:
   st.caption("Asset Management")
   if st.session_state.user_name:
     st.caption(f"👤 User: **{st.session_state.user_name}**")
+
+    sisa_sesi_menit = max(
+        1,
+        int(
+            (SESSION_TIMEOUT_SECONDS - (time.time() - st.session_state.login_at))
+            // 60
+        ),
+    )
+    st.caption(f"⏱️ Sisa sesi: ~{sisa_sesi_menit} menit")
 
   uploaded_file = st.file_uploader(
       f"Upload File Excel - Jadwal (Maks. {MAX_EXCEL_SIZE_MB} MB)",
