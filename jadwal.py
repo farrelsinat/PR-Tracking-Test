@@ -1,6 +1,7 @@
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 import hmac
+import io
 import re
 import time
 from zoneinfo import ZoneInfo
@@ -82,6 +83,7 @@ for k_def, v_def in [
     ("pin_lock_until", 0.0),
     ("uploader_key", 0),
     ("logged_dedup_keys", set()),
+    ("session_expired_notice", False),
 ]:
   if k_def not in st.session_state:
     st.session_state[k_def] = v_def
@@ -166,17 +168,18 @@ def _logout_session():
   st.session_state.login_at = 0.0
   st.session_state.logged_dedup_keys = set()
 
+
 def _get_allowed_user_pins() -> dict[str, str]:
-     """Mengambil mapping {nama_ternormalisasi: pin} dari st.secrets['user_pins']."""
-     raw_map = st.secrets.get("user_pins", {})
-     allowed: dict[str, str] = {}
-     if isinstance(raw_map, Mapping):
-       for raw_user, raw_pin in raw_map.items():
-         norm_user = _normalize_username(str(raw_user))
-         pin_str = str(raw_pin) if raw_pin is not None else ""
-         if norm_user and pin_str:
-           allowed[norm_user] = pin_str
-     return allowed
+  """Mengambil mapping {nama_ternormalisasi: pin} dari st.secrets['user_pins']."""
+  raw_map = st.secrets.get("user_pins", {})
+  allowed: dict[str, str] = {}
+  if isinstance(raw_map, Mapping):
+    for raw_user, raw_pin in raw_map.items():
+      norm_user = _normalize_username(str(raw_user))
+      pin_str = str(raw_pin) if raw_pin is not None else ""
+      if norm_user and pin_str:
+        allowed[norm_user] = pin_str
+  return allowed
 
 
 def _verify_user_pin(
@@ -190,6 +193,7 @@ def _verify_user_pin(
       input_pin.encode("utf-8"), expected_pin.encode("utf-8")
   )
 
+
 def _is_session_expired(current_ts: float) -> bool:
   """Mengembalikan True jika sesi aktif sudah melewati batas waktu 1 jam."""
   if not st.session_state.get("pin_valid", False):
@@ -199,10 +203,8 @@ def _is_session_expired(current_ts: float) -> bool:
     return False
   return (current_ts - login_at) >= SESSION_TIMEOUT_SECONDS
 
-now_ts = time.time()
 
-if "session_expired_notice" not in st.session_state:
-  st.session_state.session_expired_notice = False
+now_ts = time.time()
 
 if _is_session_expired(now_ts):
   expired_user = st.session_state.user_name
@@ -315,7 +317,6 @@ if not st.session_state.pin_valid:
                     f" ke-{st.session_state.failed_pin_attempts})"
                 ),
             )
-            # Pesan error dibuat generik agar tidak membocorkan nama mana saja yang terdaftar
             st.error(
                 "Nama atau PIN tidak sesuai. Sisa kesempatan percobaan:"
                 f" **{sisa_percobaan} kali**."
@@ -684,51 +685,82 @@ def _parse_pr_info_sheet(xls: pd.ExcelFile, sheet_name: str | None) -> dict:
   return pr_info_map
 
 
-def _parse_mata_anggaran_sheet(xls: pd.ExcelFile, sheet_name: str | None):
+def _parse_list_investasi_sheet(
+    xls: pd.ExcelFile, sheet_name: str | None
+) -> pd.DataFrame:
+  """Membaca dan menormalkan sheet List Investasi (Mata Anggaran, Fungsi, Purpose, Sub Total PR (USD))."""
   if sheet_name is None:
-    return pd.DataFrame(), [], "Sub Total PR"
+    return pd.DataFrame()
 
-  df_ma = pd.read_excel(
+  df_inv = pd.read_excel(
       xls,
       sheet_name=sheet_name,
       keep_default_na=False,
       nrows=MAX_EXCEL_ROWS + 1,
   )
-  if len(df_ma) > MAX_EXCEL_ROWS:
+  if len(df_inv) > MAX_EXCEL_ROWS:
     raise ValueError(
         f"Jumlah baris pada sheet '{sheet_name}' melebihi batas maksimal {MAX_EXCEL_ROWS:,}."
     )
 
-  df_ma.columns = df_ma.columns.astype(str).str.strip()
-  if df_ma.empty or "Nomor PR" not in df_ma.columns:
-    return pd.DataFrame(), [], "Sub Total PR"
+  df_inv.columns = df_inv.columns.astype(str).str.strip()
+  if df_inv.empty or "Nomor PR" not in df_inv.columns:
+    return pd.DataFrame()
 
-  df_ma["Nomor PR"] = df_ma["Nomor PR"].apply(_clean_id_str)
-  df_ma = df_ma[
-      (df_ma["Nomor PR"] != "")
-      & (~df_ma["Nomor PR"].str.lower().str.startswith("total"))
+  df_inv["Nomor PR"] = df_inv["Nomor PR"].apply(_clean_id_str)
+  df_inv = df_inv[
+      (df_inv["Nomor PR"] != "")
+      & (~df_inv["Nomor PR"].str.lower().str.startswith("total"))
   ].copy()
-  if df_ma.empty:
-    return pd.DataFrame(), [], "Sub Total PR"
+  if df_inv.empty:
+    return pd.DataFrame()
 
-  total_col = next(
+  val_col = next(
       (
           c
-          for c in df_ma.columns
-          if c.strip().lower() in ("sub total pr", "grand total")
+          for c in df_inv.columns
+          if c.strip().lower()
+          in ("sub total pr (usd)", "sub total pr", "grand total")
       ),
-      "Sub Total PR",
+      None,
   )
-  fund_cols = [c for c in df_ma.columns if c not in ("Nomor PR", total_col)]
+  if val_col is None:
+    return pd.DataFrame()
 
-  for c in fund_cols:
-    df_ma[c] = pd.to_numeric(df_ma[c], errors="coerce").fillna(0.0)
-  df_ma[total_col] = (
-      pd.to_numeric(df_ma[total_col], errors="coerce").fillna(0.0)
-      if total_col in df_ma.columns
-      else df_ma[fund_cols].sum(axis=1)
+  df_inv["Sub Total PR (USD)"] = pd.to_numeric(
+      df_inv[val_col], errors="coerce"
+  ).fillna(0.0)
+
+  for dim_col in ("Mata Anggaran", "Fungsi", "Purpose"):
+    if dim_col in df_inv.columns:
+      df_inv[dim_col] = _clean_text_series(df_inv[dim_col], 150).replace(
+          "", "Tidak Terdefinisi"
+      )
+    else:
+      df_inv[dim_col] = "Tidak Terdefinisi"
+
+  return df_inv[
+      ["Nomor PR", "Mata Anggaran", "Fungsi", "Purpose", "Sub Total PR (USD)"]
+  ].reset_index(drop=True)
+
+
+def _build_investasi_pivot(
+    df_inv: pd.DataFrame, dim_col: str, total_col: str = "Total Nilai PR (USD)"
+) -> tuple[pd.DataFrame, list[str]]:
+  """Membentuk tabel pivot Nomor PR x Kategori Dimensi + Total Nilai PR (USD)."""
+  if df_inv.empty or dim_col not in df_inv.columns:
+    return pd.DataFrame(), []
+
+  piv = df_inv.pivot_table(
+      index="Nomor PR",
+      columns=dim_col,
+      values="Sub Total PR (USD)",
+      aggfunc="sum",
+      fill_value=0.0,
   )
-  return df_ma.reset_index(drop=True), fund_cols, total_col
+  cat_cols = list(piv.columns)
+  piv[total_col] = piv[cat_cols].sum(axis=1)
+  return piv.reset_index(), cat_cols
 
 
 def _process_jadwal_sheet(
@@ -808,9 +840,11 @@ def _process_jadwal_sheet(
   df["Realisasi_Is_None"] = df["Realisasi_Input"].apply(_is_none_text)
   df["Realisasi_Tgl"] = _parse_tanggal_fleksibel(df["Realisasi_Input"])
 
-  default_ts = pd.to_datetime(pd.to_datetime(fallback_date)
+  default_ts = pd.to_datetime(
+      pd.to_datetime(fallback_date)
       if fallback_date and str(fallback_date).strip()
-      else pd.Timestamp.now().normalize())
+      else pd.Timestamp.now(tz=TZ_WIB).tz_localize(None).normalize()
+  )
   processed_groups = []
 
   for pr_num, group in df.groupby("Nomor PR", sort=False):
@@ -1019,17 +1053,25 @@ def _evaluasi_10_aturan_pr(
   for _, r in df_rm.iterrows():
     pr_str = _clean_id_str(r.get("Nomor PR", ""))
 
+    # 1. Nomor PR sudah berupa nomor (bukan kalimat)
     s1 = 1.0 if (pr_str != "" and re.fullmatch(r"\d+", pr_str)) else 0.0
+
+    # 2. BOQ Done = 1, kosong = 0
     boq_low = _clean_text_str(r.get("Status_BOQ", "")).lower()
     s2 = 1.0 if boq_low == "done" else 0.0
 
+    # 3. Plan DT dan Hari terisi = 1, kosong = 0
     plan_dt_ok = _clean_text_str(r.get("Plan_DT", "")) != ""
     hari_pr_ok = _clean_text_str(r.get("Hari_PR", "")) != ""
     s3 = 1.0 if (plan_dt_ok and hari_pr_ok) else 0.0
 
+    # 4. Memo DP3 sudah diisi = 1, kosong = 0
     s4 = 1.0 if _clean_text_str(r.get("Memo_DP3", "")) != "" else 0.0
+
+    # 5. Header terisi = 1, kosong = 0
     s5 = 1.0 if _clean_text_str(r.get("Header_PR", "")) != "" else 0.0
 
+    # 6. Status: proses = 1, hold = 0.5, resend = 0.25, cancel/kosong = 0
     st_low = _clean_text_str(r.get("Status_PR", "")).lower()
     if "proses" in st_low:
       s6 = 1.0
@@ -1037,17 +1079,28 @@ def _evaluasi_10_aturan_pr(
       s6 = 0.5
     elif "resend" in st_low:
       s6 = 0.25
+    elif "cancel" in st_low:
+      s6 = 0.0
     else:
       s6 = 0.0
 
+    # 7. Progres Tab 2 (Pra Tender s/d Goods Receipt)
     _, _, pct_tab2 = pr_progres_map.get(pr_str, (0, 0, 0.0))
     s7 = round(min(max(float(pct_tab2) / 100.0, 0.0), 1.0), 2)
 
+    # 8. Buyer terisi = 1, kosong = 0
     s8 = 1.0 if _clean_text_str(r.get("Buyer", "")) != "" else 0.0
 
+    # 9. Sign: kosong = 1, FAC = 0.5
     sign_up = _clean_text_str(r.get("Sign_Clean", "")).upper()
-    s9 = 0.5 if "FAC" in sign_up else 1.0
+    if sign_up == "":
+      s9 = 1.0
+    elif "FAC" in sign_up:
+      s9 = 0.5
+    else:
+      s9 = 1.0
 
+    # 10. Nomor PO terisi = 1, tidak terisi = 0
     s10 = 1.0 if _clean_text_str(r.get("Nomor_PO_Terbit", "")) != "" else 0.0
 
     skor_total = s1 + s2 + s3 + s4 + s5 + s6 + s7 + s8 + s9 + s10
@@ -1073,8 +1126,7 @@ def _evaluasi_10_aturan_pr(
 
 def _build_risk_matrix_df(
     df_source: pd.DataFrame,
-    df_ma: pd.DataFrame,
-    fund_cols: list[str],
+    df_investasi: pd.DataFrame,
     ref_ts: pd.Timestamp,
     pr_progres_map: dict,
 ) -> pd.DataFrame:
@@ -1088,18 +1140,10 @@ def _build_risk_matrix_df(
   ]
   jadwal_grp = pd.DataFrame(metrics_rows)
 
-  if df_ma is not None and not df_ma.empty and fund_cols:
-    ma_melt = df_ma.melt(
-        id_vars=["Nomor PR"],
-        value_vars=fund_cols,
-        var_name="MA",
-        value_name="Val",
-    )
-    ma_melt = ma_melt[
-        pd.to_numeric(ma_melt["Val"], errors="coerce").fillna(0.0) > 0
-    ]
+  if df_investasi is not None and not df_investasi.empty:
+    ma_valid = df_investasi[df_investasi["Sub Total PR (USD)"] > 0]
     ma_map = (
-        ma_melt.groupby("Nomor PR")["MA"]
+        ma_valid.groupby("Nomor PR")["Mata Anggaran"]
         .agg(lambda s: ", ".join(dict.fromkeys(s)))
         .to_dict()
     )
@@ -1224,8 +1268,6 @@ def _build_risk_matrix_df(
 
 @st.cache_data(show_spinner=False)
 def _load_schedule_from_bytes(file_bytes: bytes, ref_date_str: str):
-  import io
-
   bio = io.BytesIO(file_bytes)
   xls = pd.ExcelFile(bio)
   if len(xls.sheet_names) > MAX_EXCEL_SHEETS:
@@ -1238,18 +1280,24 @@ def _load_schedule_from_bytes(file_bytes: bytes, ref_date_str: str):
   pr_sheet = sheet_lookup.get("nomor pr")
   jadwal_adj_sheet = sheet_lookup.get("jadwal penyesuaian")
   pr_adj_sheet = sheet_lookup.get("nomor pr penyesuaian")
-  ma_sheet = next(
-      (s for s in xls.sheet_names if "anggaran" in s.strip().lower()), None
+  investasi_sheet = sheet_lookup.get("list investasi") or next(
+      (s for s in xls.sheet_names if "investasi" in s.strip().lower()), None
   )
 
   pr_info_utama = _parse_pr_info_sheet(xls, pr_sheet)
   pr_info_adj = _parse_pr_info_sheet(xls, pr_adj_sheet)
 
-  df_utama = _process_jadwal_sheet(xls, jadwal_sheet, pr_info_utama, "utama")
-  df_adj = _process_jadwal_sheet(
-      xls, jadwal_adj_sheet, pr_info_adj, "penyesuaian"
+  df_utama = _process_jadwal_sheet(
+      xls, jadwal_sheet, pr_info_utama, "utama", fallback_date=ref_date_str
   )
-  df_ma, fund_cols, ma_total_col = _parse_mata_anggaran_sheet(xls, ma_sheet)
+  df_adj = _process_jadwal_sheet(
+      xls,
+      jadwal_adj_sheet,
+      pr_info_adj,
+      "penyesuaian",
+      fallback_date=ref_date_str,
+  )
+  df_investasi = _parse_list_investasi_sheet(xls, investasi_sheet)
 
   if not df_utama.empty and not df_adj.empty:
     fac_rows = df_utama[df_utama["Is_FAC"]].drop_duplicates(
@@ -1369,7 +1417,7 @@ def _load_schedule_from_bytes(file_bytes: bytes, ref_date_str: str):
 
   ref_ts = pd.to_datetime(ref_date_str)
   df_risk_matrix = _build_risk_matrix_df(
-      df_active_merged, df_ma, fund_cols, ref_ts, pr_progres_map
+      df_active_merged, df_investasi, ref_ts, pr_progres_map
   )
 
   fac_bundle = {
@@ -1384,9 +1432,7 @@ def _load_schedule_from_bytes(file_bytes: bytes, ref_date_str: str):
       df_utama,
       df_adj,
       df_combined,
-      df_ma,
-      fund_cols,
-      ma_total_col,
+      df_investasi,
       pr_progres_map,
       resume_stats,
       df_prio_tbl,
@@ -1450,9 +1496,7 @@ if uploaded_file is not None:
         df_all,
         df_adj_all,
         df_combined_view,
-        df_ma,
-        fund_cols,
-        ma_total_col,
+        df_investasi,
         pr_progres_map,
         resume_stats,
         df_prio_tbl,
@@ -1518,97 +1562,128 @@ if uploaded_file is not None:
       ])
 
       # =======================================================================
-      # TAB 1: MATA ANGGARAN
+      # TAB 1: MATA ANGGARAN / LIST INVESTASI
       # =======================================================================
       with tab_mata_anggaran:
         st.markdown("### Mata Anggaran")
 
-        if df_ma.empty or not fund_cols:
+        if df_investasi.empty:
           st.info(
-              "Data sheet 'Mata Anggaran' tidak ditemukan atau belum terisi."
+              "Data sheet 'List Investasi' tidak ditemukan atau belum terisi."
           )
         else:
-          filter_ma_sidebar = st.checkbox(
+          opsi_daftar = {
+              "Daftar Mata Anggaran": "Mata Anggaran",
+              "Daftar Fungsi": "Fungsi",
+              "Daftar Purpose": "Purpose",
+          }
+
+          col_opt, col_cb = st.columns([2, 1])
+          pilihan_daftar = col_opt.radio(
+              "Pilih Daftar Data:",
+              options=list(opsi_daftar.keys()),
+              horizontal=True,
+              key="radio_pilihan_list_investasi",
+          )
+          filter_ma_sidebar = col_cb.checkbox(
               "Filter sesuai Nomor PR yang dipilih di sidebar",
               value=False,
               key="cb_filter_ma_sidebar",
           )
-          df_ma_view = (
-              df_ma[df_ma["Nomor PR"].isin(selected_pr)].copy()
+
+          dim_col = opsi_daftar[pilihan_daftar]
+          total_col = "Total Nilai PR (USD)"
+
+          df_inv_filtered = (
+              df_investasi[df_investasi["Nomor PR"].isin(selected_pr)]
               if filter_ma_sidebar
-              else df_ma.copy()
+              else df_investasi
           )
 
-          if df_ma_view.empty:
+          df_piv_view, cat_cols = _build_investasi_pivot(
+              df_inv_filtered, dim_col, total_col
+          )
+
+          if df_piv_view.empty or not cat_cols:
             st.warning(
                 "Nomor PR yang dipilih di sidebar tidak ditemukan pada sheet"
-                " Mata Anggaran."
+                " List Investasi."
             )
           else:
-            total_ma_usd = float(df_ma_view[ma_total_col].sum())
-            col_sums = df_ma_view[fund_cols].sum().sort_values(ascending=False)
+            total_inv_usd = float(df_piv_view[total_col].sum())
+            col_sums = df_piv_view[cat_cols].sum().sort_values(ascending=False)
 
-            m1, m2, _ = st.columns(3, border=True)
+            m1, m2, m3 = st.columns(3, border=True)
             m1.metric(
-                f"Total Anggaran dari {ma_total_col}",
-                f"USD {total_ma_usd:,.2f}",
+                total_col,
+                f"USD {total_inv_usd:,.2f}",
             )
-            m2.metric("Jumlah Nomor PR Tercatat", f"{len(df_ma_view)} PR")
+            m2.metric("Jumlah Nomor PR Tercatat", f"{len(df_piv_view)} PR")
+            m3.metric(f"Jumlah {dim_col}", f"{len(cat_cols)}")
 
-            df_ma_bar = (
+            df_bar = (
                 col_sums[col_sums > 0]
                 .reset_index()
-                .rename(columns={"index": "Mata Anggaran", 0: "Total (USD)"})
+                .rename(columns={"index": dim_col, 0: total_col})
             )
-            if not df_ma_bar.empty:
-              fig_ma = px.bar(
-                  df_ma_bar,
-                  x="Mata Anggaran",
-                  y="Total (USD)",
-                  text=df_ma_bar["Total (USD)"].map(lambda v: f"{v:,.0f}"),
-                  title="Total Nilai per Mata Anggaran",
+            if not df_bar.empty:
+              fig_inv = px.bar(
+                  df_bar,
+                  x=dim_col,
+                  y=total_col,
+                  text=df_bar[total_col].map(lambda v: f"{v:,.0f}"),
+                  title=f"{total_col} berdasarkan {dim_col}",
               )
-              max_ma_val = max(float(df_ma_bar["Total (USD)"].max()), 1.0)
-              fig_ma.update_traces(
-                  marker_color="#2563eb", textposition="outside"
+              max_inv_val = max(float(df_bar[total_col].max()), 1.0)
+              fig_inv.update_traces(
+                  marker_color="#2563eb",
+                  textposition="outside",
+                  hovertemplate=(
+                      f"<b>{dim_col}:</b> %{{x}}<br>"
+                      f"<b>{total_col}:</b> USD %{{y:,.2f}}"
+                      "<extra></extra>"
+                  ),
               )
-              fig_ma.update_layout(
+              fig_inv.update_layout(
                   plot_bgcolor="white",
                   yaxis=dict(
                       tickprefix="USD ",
                       tickformat=",.0f",
                       showgrid=True,
                       gridcolor="#e2e8f0",
-                      range=[0, max_ma_val * 1.15],
+                      range=[0, max_inv_val * 1.15],
                   ),
-                  xaxis=dict(showgrid=False),
-                  margin=dict(t=50, b=50),
+                  xaxis=dict(showgrid=False, tickangle=-25),
+                  margin=dict(t=50, b=60),
               )
               st.plotly_chart(
-                  fig_ma, use_container_width=True, key="chart_mata_anggaran"
+                  fig_inv,
+                  use_container_width=True,
+                  key=f"chart_list_investasi_{dim_col}",
               )
 
-            display_ma_cols = ["Nomor PR"] + fund_cols + [ma_total_col]
-            df_ma_tbl = df_ma_view[display_ma_cols].copy()
+            st.subheader(pilihan_daftar)
+            display_cols = ["Nomor PR"] + cat_cols + [total_col]
+            df_tbl = df_piv_view[display_cols].copy()
 
-            total_row_dict = {"Nomor PR": "Total Mata Anggaran"}
-            for c in fund_cols + [ma_total_col]:
-              val_sum = float(df_ma_tbl[c].sum())
+            total_row_dict = {"Nomor PR": f"Total {dim_col}"}
+            for c in cat_cols + [total_col]:
+              val_sum = float(df_tbl[c].sum())
               total_row_dict[c] = _format_usd(val_sum) if val_sum > 0 else "-"
-              df_ma_tbl[c] = df_ma_tbl[c].apply(
+              df_tbl[c] = df_tbl[c].apply(
                   lambda v: _format_usd(v) if v > 0 else "-"
               )
 
-            df_ma_tbl = df_ma_tbl.reset_index(drop=True)
-            df_ma_tbl.index = range(1, len(df_ma_tbl) + 1)
-            df_ma_tbl_final = pd.concat(
-                [df_ma_tbl, pd.DataFrame([total_row_dict], index=["Total"])]
+            df_tbl = df_tbl.reset_index(drop=True)
+            df_tbl.index = range(1, len(df_tbl) + 1)
+            df_tbl_final = pd.concat(
+                [df_tbl, pd.DataFrame([total_row_dict], index=["Total"])]
             )
 
             st.dataframe(
-                df_ma_tbl_final,
+                df_tbl_final,
                 use_container_width=True,
-                key="tabel_mata_anggaran",
+                key=f"tabel_list_investasi_{dim_col}",
             )
 
       # =======================================================================
@@ -2107,6 +2182,12 @@ if uploaded_file is not None:
               adj_cum_vals = [0.0] * len(period_range)
               adj_pct_vals = [0.0] * len(period_range)
 
+            pr_adj_vs_orig_pct = (
+                (total_nilai_pr_active / total_nilai_pr_all) * 100.0
+                if total_nilai_pr_all > 0
+                else 0.0
+            )
+
             real_monthly, real_cum = _agg_monthly(
                 df_gr_real_valid, "Nilai_PO_Num"
             )
@@ -2160,7 +2241,7 @@ if uploaded_file is not None:
                         "Bulan: %{x}<br>"
                         "Nilai PR Bulan Ini: <b>USD %{customdata[0]:,.2f}</b><br>"
                         "Akumulasi Nilai PR: <b>USD %{y:,.2f}</b><br>"
-                        "Persentase vs Total PR Awal: <b>%{customdata[1]:.2f}%</b>"
+                        "Persentase dengan Total PR Awal: <b>%{customdata[1]:.2f}%</b>"
                         "<extra></extra>"
                     ),
                 )
@@ -2203,14 +2284,20 @@ if uploaded_file is not None:
                     text=[f"{pct:.1f}%" for pct in adj_pct_vals],
                     textposition="bottom right",
                     customdata=list(
-                        zip(adj_plan_monthly.tolist(), adj_pct_vals)
+                        zip(
+                            adj_plan_monthly.tolist(),
+                            adj_pct_vals,
+                            [pr_adj_vs_orig_pct] * len(bulan_labels),
+                        )
                     ),
                     hovertemplate=(
                         "<b>Plan V_Goods Receipt Penyesuaian (FAC)</b><br>"
                         "Bulan: %{x}<br>"
                         "Nilai PR Bulan Ini: <b>USD %{customdata[0]:,.2f}</b><br>"
                         "Akumulasi Nilai PR Penyesuaian: <b>USD %{y:,.2f}</b><br>"
-                        "Persentase vs Total PR Penyesuaian: <b>%{customdata[1]:.2f}%</b>"
+                        "Persentase dengan PR Penyesuaian: <b>%{customdata[1]:.2f}%</b><br>"
+                        "<br>"
+                        "PR Penyesuaian vs PR Original: <b>%{customdata[2]:.2f}%</b>"
                         "<extra></extra>"
                     ),
                 )
