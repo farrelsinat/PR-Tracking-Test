@@ -338,6 +338,8 @@ RE_PENERBITAN_PO = r"t_penerbitan\s*po|penerbitan\s*po|no\s*po"
 RE_DELIVERY = r"u_delivery|u_delivered|21_delivered|delivery\s*time"
 RE_GOODS_RECEIPT = r"v_goods\s*receipt|goods\s*receipt"
 RE_FAC_CODE = r"^FAC\d+$"
+RE_PURPOSE_PDSI = re.compile(r"pdsi\s*#[^.\s]+\.([1-4])\b", re.IGNORECASE)
+RE_PURPOSE_TOKEN = re.compile(r"(#\d+\.\d+)")
 
 STAGE_ACTION_LEXICON: dict[str, str] = {
     "a_pra tender (**)": (
@@ -443,6 +445,28 @@ SIGNAL_LEXICON: dict[str, str] = {
 # ===========================================================================
 # FUNGSI HELPER, VALIDASI & PEMROSESAN DATA
 # ===========================================================================
+def _get_purpose_bar_color(purpose_name: str) -> str:
+  """Menentukan warna batang grafik berdasarkan kode PDSI #xx.1..4 pada Purpose."""
+  match = RE_PURPOSE_PDSI.search(str(purpose_name).strip())
+  if match:
+    code = match.group(1)
+    color_map = {
+        "1": "#eab308",  # Kuning
+        "2": "#16a34a",  # Hijau
+        "3": "#2563eb",  # Biru
+        "4": "#dc2626",  # Merah
+    }
+    return color_map.get(code, "#78350f")
+  return "#78350f"  # Coklat untuk selain PDSI #xx.1 - .4
+
+
+def _format_purpose_axis_label(purpose_name: str) -> str:
+  """Mengambil token '#XX.Y' saja jika sesuai pola PDSI #XX.Y/..."""
+  clean_val = " ".join(str(purpose_name or "").split()).strip()
+  match = RE_PURPOSE_TOKEN.search(clean_val)
+  return match.group(1) if match else clean_val
+
+
 def _clean_text_str(val, max_len: int = 250) -> str:
   """Membersihkan karakter kontrol/spasi berlebih tanpa melakukan HTML-escape ganda."""
   if pd.isna(val):
@@ -648,7 +672,7 @@ def _parse_pr_info_sheet(xls: pd.ExcelFile, sheet_name: str | None) -> dict:
 
   for _, r in df_pr.iterrows():
     k = _clean_id_str(r.get("Nomor PR"))
-    if k:
+    if k and k != "0":
       n_pr = pd.to_numeric(r.get("Nilai PR"), errors="coerce")
       n_po = pd.to_numeric(r.get("Nilai PO"), errors="coerce")
       pr_info_map[k] = {
@@ -710,6 +734,7 @@ def _parse_list_investasi_sheet(
   df_inv["Nomor PR"] = df_inv["Nomor PR"].apply(_clean_id_str)
   df_inv = df_inv[
       (df_inv["Nomor PR"] != "")
+      & (df_inv["Nomor PR"] != "0")
       & (~df_inv["Nomor PR"].str.lower().str.startswith("total"))
   ].copy()
   if df_inv.empty:
@@ -827,7 +852,7 @@ def _process_jadwal_sheet(
       df[col_def] = val_def
 
   df["Nomor PR"] = df["Nomor PR"].apply(_clean_id_str)
-  df = df[df["Nomor PR"] != ""].copy()
+  df = df[(df["Nomor PR"] != "") & (df["Nomor PR"] != "0")].copy()
   if df.empty:
     return pd.DataFrame()
 
@@ -1504,7 +1529,11 @@ if uploaded_file is not None:
         fac_bundle,
     ) = load_schedule_data(uploaded_file, hari_ini.strftime("%Y-%m-%d"))
 
-    daftar_pr = sorted(df_combined_view["Nomor PR"].unique())
+    daftar_pr = sorted(
+        p
+        for p in df_combined_view["Nomor PR"].unique()
+        if str(p).strip() not in ("", "0")
+    )
     _kirim_log_sheet(
         event="UPLOAD_EXCEL",
         status="BERHASIL",
@@ -1547,18 +1576,18 @@ if uploaded_file is not None:
 
       (
           tab_mata_anggaran,
+          tab_risk_matriks,
           tab_aktivitas,
           tab_gr_kurva,
           tab_analisis,
           tab_tabel,
-          tab_risk_matriks,
       ) = st.tabs([
           "Mata Anggaran",
+          "Risk Matriks",
           "Jadwal Aktivitas",
           "Plan vs Realisasi Goods Receipt",
           "Analisa Proses",
           "Tabel Prioritas dan Jadwal",
-          "Risk Matriks",
       ])
 
       # =======================================================================
@@ -1625,25 +1654,82 @@ if uploaded_file is not None:
                 col_sums[col_sums > 0]
                 .reset_index()
                 .rename(columns={"index": dim_col, 0: total_col})
+                .sort_values(total_col, ascending=False)
+                .reset_index(drop=True)
             )
             if not df_bar.empty:
-              fig_inv = px.bar(
-                  df_bar,
-                  x=dim_col,
-                  y=total_col,
-                  text=df_bar[total_col].map(lambda v: f"{v:,.0f}"),
-                  title=f"{total_col} berdasarkan {dim_col}",
-              )
-              max_inv_val = max(float(df_bar[total_col].max()), 1.0)
-              fig_inv.update_traces(
-                  marker_color="#2563eb",
-                  textposition="outside",
-                  hovertemplate=(
-                      f"<b>{dim_col}:</b> %{{x}}<br>"
-                      f"<b>{total_col}:</b> USD %{{y:,.2f}}"
-                      "<extra></extra>"
-                  ),
-              )
+              if dim_col == "Purpose":
+                df_bar["Purpose_Asli"] = df_bar[dim_col]
+                df_bar["Label_Sumbu_X"] = df_bar[dim_col].apply(
+                    _format_purpose_axis_label
+                )
+                df_bar["Warna_Batang"] = df_bar[dim_col].apply(
+                    _get_purpose_bar_color
+                )
+
+                df_bar_plot = (
+                    df_bar.groupby("Label_Sumbu_X", sort=False, as_index=False)
+                    .agg(
+                        **{
+                            total_col: (total_col, "sum"),
+                            "Warna_Batang": ("Warna_Batang", "first"),
+                            "Purpose_Asli": (
+                                "Purpose_Asli",
+                                lambda s: ", ".join(dict.fromkeys(s)),
+                            ),
+                        }
+                    )
+                    .sort_values(total_col, ascending=False)
+                    .reset_index(drop=True)
+                )
+
+                fig_inv = px.bar(
+                    df_bar_plot,
+                    x="Label_Sumbu_X",
+                    y=total_col,
+                    text=df_bar_plot[total_col].map(lambda v: f"{v:,.0f}"),
+                    title=f"{total_col} berdasarkan {dim_col}",
+                    labels={"Label_Sumbu_X": "Purpose"},
+                )
+                max_inv_val = max(float(df_bar_plot[total_col].max()), 1.0)
+                fig_inv.update_traces(
+                    marker_color=df_bar_plot["Warna_Batang"].tolist(),
+                    textposition="outside",
+                    customdata=df_bar_plot[["Purpose_Asli"]].to_numpy(),
+                    hovertemplate=(
+                        "<b>Kode Purpose:</b> %{x}<br>"
+                        "<b>Purpose:</b> %{customdata[0]}<br>"
+                        f"<b>{total_col}:</b> USD %{{y:,.2f}}"
+                        "<extra></extra>"
+                    ),
+                )
+                fig_inv.update_xaxes(
+                    type="category",
+                    categoryorder="array",
+                    categoryarray=df_bar_plot["Label_Sumbu_X"].tolist(),
+                    showgrid=False,
+                    tickangle=-35,
+                )
+              else:
+                fig_inv = px.bar(
+                    df_bar,
+                    x=dim_col,
+                    y=total_col,
+                    text=df_bar[total_col].map(lambda v: f"{v:,.0f}"),
+                    title=f"{total_col} berdasarkan {dim_col}",
+                )
+                max_inv_val = max(float(df_bar[total_col].max()), 1.0)
+                fig_inv.update_traces(
+                    marker_color="#2563eb",
+                    textposition="outside",
+                    hovertemplate=(
+                        f"<b>{dim_col}:</b> %{{x}}<br>"
+                        f"<b>{total_col}:</b> USD %{{y:,.2f}}"
+                        "<extra></extra>"
+                    ),
+                )
+                fig_inv.update_xaxes(showgrid=False, tickangle=-25)
+
               fig_inv.update_layout(
                   plot_bgcolor="white",
                   yaxis=dict(
@@ -1653,8 +1739,7 @@ if uploaded_file is not None:
                       gridcolor="#e2e8f0",
                       range=[0, max_inv_val * 1.15],
                   ),
-                  xaxis=dict(showgrid=False, tickangle=-25),
-                  margin=dict(t=50, b=60),
+                  margin=dict(t=50, b=70),
               )
               st.plotly_chart(
                   fig_inv,
@@ -1687,7 +1772,208 @@ if uploaded_file is not None:
             )
 
       # =======================================================================
-      # TAB 2: JADWAL AKTIVITAS (GANTT CHART & KARTU RINGKASAN)
+      # TAB 2: RISK MATRIKS & REKOMENDASI KEPUTUSAN
+      # =======================================================================
+      with tab_risk_matriks:
+        st.markdown(
+            "### Risk Matriks Eksposur Nilai PR & Rekomendasi Keputusan"
+        )
+
+        if df_risk_matrix.empty:
+          st.info("Data PR & Jadwal belum tersedia untuk menyusun Risk Matriks.")
+        else:
+          total_pr_rm = float(df_risk_matrix["Nilai_PR_Num"].sum())
+          if total_pr_rm > 0:
+            w_avg_kesiapan = float(
+                (
+                    df_risk_matrix["Pct_Kesiapan_Proses"]
+                    * df_risk_matrix["Nilai_PR_Num"]
+                ).sum()
+                / total_pr_rm
+            )
+          else:
+            w_avg_kesiapan = float(df_risk_matrix["Pct_Kesiapan_Proses"].mean())
+
+          high_df = df_risk_matrix[df_risk_matrix["Zona"] == "High (Merah)"]
+          k1, k2, k3 = st.columns(3, border=True)
+          k1.metric(
+              "Eksposur Risiko Tinggi (Merah)",
+              f"USD {high_df['Nilai_PR_Num'].sum():,.0f}",
+              f"{len(high_df)} PR",
+          )
+          k2.metric(
+              "Prosentase **Jumlah Item PR** Siap Proses",
+              f"{df_risk_matrix['Pct_Kesiapan_Proses'].mean():.1f}%",
+          )
+          k3.metric(
+              "Prosentase **Nilai PR (USD)** Siap Proses",
+              f"{w_avg_kesiapan:.1f}%",
+          )
+
+          y_levels, x_levels = [1, 2, 3, 4, 5], [1, 2, 3, 4, 5]
+          piv_val = (
+              df_risk_matrix.pivot_table(
+                  index="Likelihood",
+                  columns="Impact",
+                  values="Nilai_PR_Num",
+                  aggfunc="sum",
+                  fill_value=0.0,
+              )
+              .reindex(index=y_levels, columns=x_levels, fill_value=0.0)
+          )
+          piv_cnt = (
+              df_risk_matrix.pivot_table(
+                  index="Likelihood",
+                  columns="Impact",
+                  values="Nomor PR",
+                  aggfunc="count",
+                  fill_value=0,
+              )
+              .reindex(index=y_levels, columns=x_levels, fill_value=0)
+          )
+          piv_pr = (
+              df_risk_matrix.assign(
+                  _pr_clean=df_risk_matrix["Nomor PR"].astype(str).str.strip()
+              )
+              .groupby(["Likelihood", "Impact"])["_pr_clean"]
+              .apply(lambda s: ", ".join(dict.fromkeys(x for x in s if x)))
+              .unstack(fill_value="-")
+              .reindex(index=y_levels, columns=x_levels, fill_value="-")
+          )
+
+          custom_hover_data = [
+              [piv_pr.loc[l, i] for i in x_levels] for l in y_levels
+          ]
+
+          fig_rm = go.Figure(
+              data=go.Heatmap(
+                  z=[[l * i for i in x_levels] for l in y_levels],
+                  x=[
+                      "Impact 1<br>(≤ $200k)",
+                      "Impact 2<br>($200k–$400k)",
+                      "Impact 3<br>($400k–$800k)",
+                      "Impact 4<br>($800k–$1M)",
+                      "Impact 5<br>(> $1M)",
+                  ],
+                  y=[f"Likelihood {l}" for l in y_levels],
+                  text=[
+                      [
+                          f"Skor {l*i}<br><b>USD {piv_val.loc[l, i]:,.0f}</b><br>({piv_cnt.loc[l, i]} PR)"
+                          if piv_cnt.loc[l, i] > 0
+                          else "Tidak ada PR"
+                          for i in x_levels
+                      ]
+                      for l in y_levels
+                  ],
+                  texttemplate="%{text}",
+                  textfont=dict(size=11, color="#0f172a"),
+                  customdata=custom_hover_data,
+                  colorscale=[
+                      [0.0, "#bbf7d0"],
+                      [0.27, "#bbf7d0"],
+                      [0.28, "#fef08a"],
+                      [0.56, "#fef08a"],
+                      [0.57, "#fecaca"],
+                      [1.0, "#ff3c3c"],
+                  ],
+                  zmin=1,
+                  zmax=25,
+                  showscale=False,
+                  xgap=3,
+                  ygap=3,
+                  hovertemplate=(
+                      "<b>Nomor PR:</b> %{customdata}<extra></extra>"
+                  ),
+              )
+          )
+          fig_rm.update_layout(
+              xaxis_title="Dampak Nilai PR (Impact 1–5)",
+              yaxis_title="Kemungkinan Gagal / Terlambat GR (Likelihood 1–5)",
+              plot_bgcolor="white",
+              height=450,
+              margin=dict(t=30, b=50),
+          )
+          st.plotly_chart(
+              fig_rm, use_container_width=True, key="chart_risk_matrix_tab6"
+          )
+
+          col_f1, col_f2 = st.columns([1, 2])
+          zona_opt = ["Semua", "High (Merah)", "Medium (Kuning)", "Low (Hijau)"]
+          zona_pilih = col_f1.selectbox(
+              "Filter Zona Risiko", zona_opt, index=0, key="rm_zona_filter"
+          )
+          filter_rm_sidebar = col_f2.checkbox(
+              "Tampilkan tabel rekomendasi hanya untuk Nomor PR yang dipilih di sidebar",
+              value=False,
+              key="cb_rm_sidebar",
+          )
+
+          df_rm_view = df_risk_matrix.copy()
+          if zona_pilih != "Semua":
+            df_rm_view = df_rm_view[df_rm_view["Zona"] == zona_pilih]
+          if filter_rm_sidebar:
+            df_rm_view = df_rm_view[df_rm_view["Nomor PR"].isin(selected_pr)]
+
+          st.subheader("Rekomendasi Tindakan & Prosentase Kesiapan Proses")
+          if df_rm_view.empty:
+            st.info("Tidak ada Nomor PR pada kombinasi filter yang dipilih.")
+          else:
+            df_rm_sorted = df_rm_view.sort_values(
+                ["Risk_Score", "Nilai_PR_Num"], ascending=[False, False]
+            ).reset_index(drop=True)
+
+            tbl_rm = pd.DataFrame({
+                "Nomor PR": df_rm_sorted["Nomor PR"],
+                "Header": df_rm_sorted["Header_PR"],
+                "Mata Anggaran": df_rm_sorted["Mata_Anggaran"],
+                "Nilai PR": df_rm_sorted["Nilai_PR_Num"].apply(_format_usd),
+                "Tahap Aktif": df_rm_sorted["tahap_aktif"],
+                "Status": df_rm_sorted["Status_PR"].replace("", "-"),
+                "Proses Tender": df_rm_sorted["Proses_Tender"].replace("", "-"),
+                "Impact": df_rm_sorted["Impact"],
+                "Likelihood": df_rm_sorted["Likelihood"],
+                "Skor Risiko": df_rm_sorted["Risk_Score"],
+                "Prosentase Kesiapan Proses": df_rm_sorted["Pct_Kesiapan_Proses"].map(
+                    lambda p: f"{p:.1f}%"
+                ),
+                "Zona Risiko": df_rm_sorted["Zona"],
+                "Rekomendasi Tindakan": df_rm_sorted["Rekomendasi"],
+            })
+            st.dataframe(
+                tbl_rm,
+                use_container_width=True,
+                hide_index=True,
+                key="tabel_risk_matrix_tab6",
+            )
+
+            with st.expander(
+                "Rincian Skor 10 Aturan per Nomor PR",
+                expanded=False,
+            ):
+              tbl_rincian = pd.DataFrame({
+                  "Nomor PR": df_rm_sorted["Nomor PR"],
+                  "1. No PR": df_rm_sorted["R1_NoPR"],
+                  "2. BOQ": df_rm_sorted["R2_BOQ"],
+                  "3. Plan DT & Hari": df_rm_sorted["R3_PlanDT_Hari"],
+                  "4. Memo DP3": df_rm_sorted["R4_MemoDP3"],
+                  "5. Header": df_rm_sorted["R5_Header"],
+                  "6. Status": df_rm_sorted["R6_Status"],
+                  "7. Progres Gantt": df_rm_sorted["R7_Progres_Gantt"],
+                  "8. Buyer": df_rm_sorted["R8_Buyer"],
+                  "9. Sign": df_rm_sorted["R9_Sign"],
+                  "10. No PO": df_rm_sorted["R10_NoPO"],
+                  "Total Skor (Maks 10)": df_rm_sorted["Skor_10_Aturan"],
+                  "Prosentase Kesiapan Proses (%)": df_rm_sorted["Pct_Kesiapan_Proses"],
+              })
+              st.dataframe(
+                  tbl_rincian,
+                  use_container_width=True,
+                  hide_index=True,
+                  key="tabel_rincian_10_aturan_tab6",
+              )
+
+      # =======================================================================
+      # TAB 3: JADWAL AKTIVITAS (GANTT CHART & KARTU RINGKASAN)
       # =======================================================================
       with tab_aktivitas:
         st.markdown("### Gantt Chart Proses Pra Tender - Goods Receipt")
@@ -2082,7 +2368,7 @@ if uploaded_file is not None:
             st.error("  \n".join(warning_lines))
 
       # =======================================================================
-      # TAB 3: GRAFIK AKUMULASI PLAN VS REALISASI V_GOODS RECEIPT
+      # TAB 4: GRAFIK AKUMULASI PLAN VS REALISASI V_GOODS RECEIPT
       # =======================================================================
       with tab_gr_kurva:
         st.markdown("### Plan GR berdasarkan Nilai PR vs Realisasi Nilai PO")
@@ -2454,7 +2740,7 @@ if uploaded_file is not None:
             )
 
       # =======================================================================
-      # TAB 4: ANALISA PROSES (MARKER MERAH & RATA-RATA DELAY PER TAHAPAN)
+      # TAB 5: ANALISA PROSES (MARKER MERAH & RATA-RATA DELAY PER TAHAPAN)
       # =======================================================================
       with tab_analisis:
         st.markdown(
@@ -2594,7 +2880,7 @@ if uploaded_file is not None:
             )
 
       # =======================================================================
-      # TAB 5: TABEL PRIORITAS DAN JADWAL
+      # TAB 6: TABEL PRIORITAS DAN JADWAL
       # =======================================================================
       with tab_tabel:
         st.markdown("### Tabel Prioritas Pengadaan Berdasarkan Nilai PR")
@@ -2634,207 +2920,6 @@ if uploaded_file is not None:
         st.dataframe(
             df_display, use_container_width=True, key="tabel_detail_pr"
         )
-
-      # =======================================================================
-      # TAB 6: RISK MATRIKS & REKOMENDASI KEPUTUSAN
-      # =======================================================================
-      with tab_risk_matriks:
-        st.markdown(
-            "### Risk Matriks Eksposur Nilai PR & Rekomendasi Keputusan"
-        )
-
-        if df_risk_matrix.empty:
-          st.info("Data PR & Jadwal belum tersedia untuk menyusun Risk Matriks.")
-        else:
-          total_pr_rm = float(df_risk_matrix["Nilai_PR_Num"].sum())
-          if total_pr_rm > 0:
-            w_avg_kesiapan = float(
-                (
-                    df_risk_matrix["Pct_Kesiapan_Proses"]
-                    * df_risk_matrix["Nilai_PR_Num"]
-                ).sum()
-                / total_pr_rm
-            )
-          else:
-            w_avg_kesiapan = float(df_risk_matrix["Pct_Kesiapan_Proses"].mean())
-
-          high_df = df_risk_matrix[df_risk_matrix["Zona"] == "High (Merah)"]
-          k1, k2, k3 = st.columns(3, border=True)
-          k1.metric(
-              "Eksposur Risiko Tinggi (Merah)",
-              f"USD {high_df['Nilai_PR_Num'].sum():,.0f}",
-              f"{len(high_df)} PR",
-          )
-          k2.metric(
-              "Prosentase **Jumlah Item PR** Siap Proses",
-              f"{df_risk_matrix['Pct_Kesiapan_Proses'].mean():.1f}%",
-          )
-          k3.metric(
-              "Prosentase **Nilai PR (USD)** Siap Proses",
-              f"{w_avg_kesiapan:.1f}%",
-          )
-
-          y_levels, x_levels = [1, 2, 3, 4, 5], [1, 2, 3, 4, 5]
-          piv_val = (
-              df_risk_matrix.pivot_table(
-                  index="Likelihood",
-                  columns="Impact",
-                  values="Nilai_PR_Num",
-                  aggfunc="sum",
-                  fill_value=0.0,
-              )
-              .reindex(index=y_levels, columns=x_levels, fill_value=0.0)
-          )
-          piv_cnt = (
-              df_risk_matrix.pivot_table(
-                  index="Likelihood",
-                  columns="Impact",
-                  values="Nomor PR",
-                  aggfunc="count",
-                  fill_value=0,
-              )
-              .reindex(index=y_levels, columns=x_levels, fill_value=0)
-          )
-          piv_pr = (
-              df_risk_matrix.assign(
-                  _pr_clean=df_risk_matrix["Nomor PR"].astype(str).str.strip()
-              )
-              .groupby(["Likelihood", "Impact"])["_pr_clean"]
-              .apply(lambda s: ", ".join(dict.fromkeys(x for x in s if x)))
-              .unstack(fill_value="-")
-              .reindex(index=y_levels, columns=x_levels, fill_value="-")
-          )
-
-          custom_hover_data = [
-              [piv_pr.loc[l, i] for i in x_levels] for l in y_levels
-          ]
-
-          fig_rm = go.Figure(
-              data=go.Heatmap(
-                  z=[[l * i for i in x_levels] for l in y_levels],
-                  x=[
-                      "Impact 1<br>(≤ $200k)",
-                      "Impact 2<br>($200k–$400k)",
-                      "Impact 3<br>($400k–$800k)",
-                      "Impact 4<br>($800k–$1M)",
-                      "Impact 5<br>(> $1M)",
-                  ],
-                  y=[f"Likelihood {l}" for l in y_levels],
-                  text=[
-                      [
-                          f"Skor {l*i}<br><b>USD {piv_val.loc[l, i]:,.0f}</b><br>({piv_cnt.loc[l, i]} PR)"
-                          if piv_cnt.loc[l, i] > 0
-                          else "Tidak ada PR"
-                          for i in x_levels
-                      ]
-                      for l in y_levels
-                  ],
-                  texttemplate="%{text}",
-                  textfont=dict(size=11, color="#0f172a"),
-                  customdata=custom_hover_data,
-                  colorscale=[
-                      [0.0, "#bbf7d0"],
-                      [0.27, "#bbf7d0"],
-                      [0.28, "#fef08a"],
-                      [0.56, "#fef08a"],
-                      [0.57, "#fecaca"],
-                      [1.0, "#ff3c3c"],
-                  ],
-                  zmin=1,
-                  zmax=25,
-                  showscale=False,
-                  xgap=3,
-                  ygap=3,
-                  hovertemplate=(
-                      "<b>Nomor PR:</b> %{customdata}<extra></extra>"
-                  ),
-              )
-          )
-          fig_rm.update_layout(
-              xaxis_title="Dampak Nilai PR (Impact 1–5)",
-              yaxis_title="Kemungkinan Gagal / Terlambat GR (Likelihood 1–5)",
-              plot_bgcolor="white",
-              height=450,
-              margin=dict(t=30, b=50),
-          )
-          st.plotly_chart(
-              fig_rm, use_container_width=True, key="chart_risk_matrix_tab6"
-          )
-
-          col_f1, col_f2 = st.columns([1, 2])
-          zona_opt = ["Semua", "High (Merah)", "Medium (Kuning)", "Low (Hijau)"]
-          zona_pilih = col_f1.selectbox(
-              "Filter Zona Risiko", zona_opt, index=0, key="rm_zona_filter"
-          )
-          filter_rm_sidebar = col_f2.checkbox(
-              "Tampilkan tabel rekomendasi hanya untuk Nomor PR yang dipilih di sidebar",
-              value=False,
-              key="cb_rm_sidebar",
-          )
-
-          df_rm_view = df_risk_matrix.copy()
-          if zona_pilih != "Semua":
-            df_rm_view = df_rm_view[df_rm_view["Zona"] == zona_pilih]
-          if filter_rm_sidebar:
-            df_rm_view = df_rm_view[df_rm_view["Nomor PR"].isin(selected_pr)]
-
-          st.subheader("Rekomendasi Tindakan & Prosentase Kesiapan Proses")
-          if df_rm_view.empty:
-            st.info("Tidak ada Nomor PR pada kombinasi filter yang dipilih.")
-          else:
-            df_rm_sorted = df_rm_view.sort_values(
-                ["Risk_Score", "Nilai_PR_Num"], ascending=[False, False]
-            ).reset_index(drop=True)
-
-            tbl_rm = pd.DataFrame({
-                "Nomor PR": df_rm_sorted["Nomor PR"],
-                "Header": df_rm_sorted["Header_PR"],
-                "Mata Anggaran": df_rm_sorted["Mata_Anggaran"],
-                "Nilai PR": df_rm_sorted["Nilai_PR_Num"].apply(_format_usd),
-                "Tahap Aktif": df_rm_sorted["tahap_aktif"],
-                "Status": df_rm_sorted["Status_PR"].replace("", "-"),
-                "Proses Tender": df_rm_sorted["Proses_Tender"].replace("", "-"),
-                "Impact": df_rm_sorted["Impact"],
-                "Likelihood": df_rm_sorted["Likelihood"],
-                "Skor Risiko": df_rm_sorted["Risk_Score"],
-                "Prosentase Kesiapan Proses": df_rm_sorted["Pct_Kesiapan_Proses"].map(
-                    lambda p: f"{p:.1f}%"
-                ),
-                "Zona Risiko": df_rm_sorted["Zona"],
-                "Rekomendasi Tindakan": df_rm_sorted["Rekomendasi"],
-            })
-            st.dataframe(
-                tbl_rm,
-                use_container_width=True,
-                hide_index=True,
-                key="tabel_risk_matrix_tab6",
-            )
-
-            with st.expander(
-                "Rincian Skor 10 Aturan per Nomor PR",
-                expanded=False,
-            ):
-              tbl_rincian = pd.DataFrame({
-                  "Nomor PR": df_rm_sorted["Nomor PR"],
-                  "1. No PR": df_rm_sorted["R1_NoPR"],
-                  "2. BOQ": df_rm_sorted["R2_BOQ"],
-                  "3. Plan DT & Hari": df_rm_sorted["R3_PlanDT_Hari"],
-                  "4. Memo DP3": df_rm_sorted["R4_MemoDP3"],
-                  "5. Header": df_rm_sorted["R5_Header"],
-                  "6. Status": df_rm_sorted["R6_Status"],
-                  "7. Progres Gantt": df_rm_sorted["R7_Progres_Gantt"],
-                  "8. Buyer": df_rm_sorted["R8_Buyer"],
-                  "9. Sign": df_rm_sorted["R9_Sign"],
-                  "10. No PO": df_rm_sorted["R10_NoPO"],
-                  "Total Skor (Maks 10)": df_rm_sorted["Skor_10_Aturan"],
-                  "Prosentase Kesiapan Proses (%)": df_rm_sorted["Pct_Kesiapan_Proses"],
-              })
-              st.dataframe(
-                  tbl_rincian,
-                  use_container_width=True,
-                  hide_index=True,
-                  key="tabel_rincian_10_aturan_tab6",
-              )
 
     else:
       st.warning(
